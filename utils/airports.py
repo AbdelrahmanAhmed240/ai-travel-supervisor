@@ -1,26 +1,35 @@
-"""Curated airport directory and formatting helpers for the Voyage AI UI."""
-
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class Airport:
-    """Represents an airport with its verified 3-letter IATA code."""
-
     code: str
     name: str
     city: str
     country: str
 
     @property
-    def label(self) -> str:
-        """Human-readable dropdown label displaying IATA code and airport details."""
+    def label(self):
         return f"{self.code} — {self.name} ({self.city}, {self.country})"
 
 
-AIRPORTS: tuple[Airport, ...] = (
+COUNTRY_TO_ISO = {
+    "Australia": "AU", "Austria": "AT", "Bahrain": "BH",
+    "Belgium": "BE", "Canada": "CA", "Egypt": "EG",
+    "Ethiopia": "ET", "France": "FR", "Germany": "DE",
+    "Greece": "GR", "Hong Kong": "HK", "India": "IN",
+    "Ireland": "IE", "Italy": "IT", "Japan": "JP",
+    "Jordan": "JO", "Kenya": "KE", "Kuwait": "KW",
+    "Lebanon": "LB", "Malaysia": "MY", "Morocco": "MA",
+    "Netherlands": "NL", "Oman": "OM", "Portugal": "PT",
+    "Qatar": "QA", "Saudi Arabia": "SA", "Singapore": "SG",
+    "South Africa": "ZA", "South Korea": "KR", "Spain": "ES",
+    "Switzerland": "CH", "Thailand": "TH", "Tunisia": "TN",
+    "Turkey": "TR", "UAE": "AE", "United Kingdom": "GB",
+    "United States": "US",
+}
+
+AIRPORTS = [
     # Middle East & North Africa
     Airport("CAI", "Cairo International Airport", "Cairo", "Egypt"),
     Airport("HBE", "Borg El Arab International Airport", "Alexandria", "Egypt"),
@@ -78,7 +87,7 @@ AIRPORTS: tuple[Airport, ...] = (
     Airport("BOS", "Boston Logan International Airport", "Boston", "United States"),
     Airport("YYZ", "Toronto Pearson International Airport", "Toronto", "Canada"),
     Airport("YVR", "Vancouver International Airport", "Vancouver", "Canada"),
-    # Asia-Pacific & Sub-Saharan Africa
+    # Asia-Pacific & Africa
     Airport("SIN", "Singapore Changi Airport", "Singapore", "Singapore"),
     Airport("HND", "Tokyo Haneda Airport", "Tokyo", "Japan"),
     Airport("NRT", "Narita International Airport", "Tokyo", "Japan"),
@@ -93,13 +102,54 @@ AIRPORTS: tuple[Airport, ...] = (
     Airport("JNB", "O. R. Tambo International Airport", "Johannesburg", "South Africa"),
     Airport("ADD", "Addis Ababa Bole International Airport", "Addis Ababa", "Ethiopia"),
     Airport("NBO", "Jomo Kenyatta International Airport", "Nairobi", "Kenya"),
-)
+]
 
-AIRPORTS_BY_CODE: dict[str, Airport] = {airport.code: airport for airport in AIRPORTS}
-AIRPORT_CODES: list[str] = [airport.code for airport in AIRPORTS]
+AIRPORTS_BY_CODE = {airport.code: airport for airport in AIRPORTS}
+AIRPORT_CODES = [airport.code for airport in AIRPORTS]
 
 
-def format_airport_option(code: str) -> str:
-    """Return the formatted label for an airport IATA code."""
+def format_airport_option(code):
     airport = AIRPORTS_BY_CODE.get(code)
     return airport.label if airport else code
+
+
+def get_location(airport):
+    return {
+        "city": airport.city,
+        "country": airport.country,
+        "country_code": COUNTRY_TO_ISO.get(airport.country, ""),
+        "iata_code": airport.code,
+    }
+
+
+def get_hotel_destinations():
+    destinations = {}
+    for airport in AIRPORTS:
+        country_code = COUNTRY_TO_ISO.get(airport.country)
+        key = (airport.city.lower(), country_code)
+        if country_code and key not in destinations:
+            destinations[key] = {
+                **get_location(airport),
+                "label": f"{airport.city}, {airport.country} ({country_code})",
+            }
+    return list(destinations.values())
+
+
+def find_location_by_text(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+
+    text = text.strip()
+    if text.upper() in AIRPORTS_BY_CODE:
+        return get_location(AIRPORTS_BY_CODE[text.upper()])
+
+    lower = text.lower()
+    for airport in AIRPORTS:
+        if airport.city.lower() == lower:
+            return get_location(airport)
+
+    for airport in AIRPORTS:
+        if lower in airport.city.lower():
+            return get_location(airport)
+
+    return None

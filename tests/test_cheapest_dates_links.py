@@ -13,12 +13,10 @@ from unittest.mock import MagicMock, patch
 
 from streamlit.testing.v1 import AppTest
 
-from core.url_utils import extract_booking_url
-from services.flight_processing import (
+from tools.flight_tools import (
+    extract_booking_url,
     normalize_cheapest_dates_results,
     rank_flight_results,
-)
-from tools.flight_tools import (
     search_cheapest_dates,
     search_oneway_flights,
     search_roundtrip_flights,
@@ -166,8 +164,8 @@ class TestCheapestDatesBookingLinks(unittest.TestCase):
         }
 
         at = AppTest.from_file(APP_PATH, default_timeout=15)
-        at.session_state["search_result"] = raw_response
-        at.session_state["search_meta"] = {
+        at.session_state["flight_search_result"] = raw_response
+        at.session_state["flight_search_meta"] = {
             "trip_type": "Cheapest dates",
             "origin": "JFK",
             "destination": "LAX",
@@ -216,8 +214,8 @@ class TestCheapestDatesBookingLinks(unittest.TestCase):
         }
 
         at = AppTest.from_file(APP_PATH, default_timeout=15)
-        at.session_state["search_result"] = raw_response
-        at.session_state["search_meta"] = {
+        at.session_state["flight_search_result"] = raw_response
+        at.session_state["flight_search_meta"] = {
             "trip_type": "Cheapest dates",
             "origin": "JFK",
             "destination": "LAX",

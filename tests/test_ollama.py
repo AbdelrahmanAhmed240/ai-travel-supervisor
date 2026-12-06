@@ -1,9 +1,6 @@
-from langchain_ollama import ChatOllama
+from config import get_model
 
-llm = ChatOllama(
-    model="llama3.2",
-    temperature=0,
-)
+llm = get_model()
 
 response = llm.invoke("Say hello in one sentence.")
 

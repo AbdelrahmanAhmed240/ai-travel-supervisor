@@ -1,29 +1,34 @@
 """Application configuration for Voyage AI.
-
-Loads environment variables for RapidAPI and Ollama and exposes dynamic
-configuration helpers plus a lazy `get_llm()` factory so modules that only
-need environment settings do not eagerly import or initialize LangChain/Ollama.
+Loads environment variables for Google Flights (RapidAPI), Hotels (Nuitée),
+optional fallback endpoints, and Ollama.
 """
-
 from __future__ import annotations
-
 import os
 from typing import Any
-
 from dotenv import load_dotenv
 
 load_dotenv()
 
-OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2")
+OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 _default_llm: Any = None
 
-
 def get_rapidapi_key() -> str | None:
-    """Read `RAPIDAPI_KEY` dynamically from the current process environment."""
+    """Read `RAPIDAPI_KEY` dynamically from the environment."""
     return (os.getenv("RAPIDAPI_KEY") or "").strip() or None
 
+def get_nuitee_api_key() -> str | None:
+    """Read `NUITEE_API_KEY` dynamically from the environment."""
+    return (os.getenv("NUITEE_API_KEY") or "").strip() or None
+
+def get_flight_fallback_url() -> str | None:
+    """Read optional fallback flight API URL from the environment."""
+    return (os.getenv("FLIGHT_FALLBACK_URL") or "").strip() or None
+
+def get_hotel_fallback_url() -> str | None:
+    """Read optional fallback hotel API URL from the environment."""
+    return (os.getenv("HOTEL_FALLBACK_URL") or "").strip() or None
 
 def get_llm(
     *,
@@ -51,11 +56,16 @@ def get_llm(
 
     return instance
 
+def get_model(**kwargs: Any) -> Any:
+    """Alias for `get_llm()` used by the Travel Supervisor."""
+    return get_llm(**kwargs)
 
 def __getattr__(name: str) -> Any:
-    """Support dynamic `RAPIDAPI_KEY` and lazy `llm` lookups on `config`."""
+    """Support dynamic `RAPIDAPI_KEY`, `NUITEE_API_KEY`, and lazy `llm` lookups."""
     if name == "RAPIDAPI_KEY":
         return get_rapidapi_key()
+    if name == "NUITEE_API_KEY":
+        return get_nuitee_api_key()
     if name == "llm":
         return get_llm()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

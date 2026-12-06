@@ -1,9 +1,4 @@
-"""Streamlit TTL caching wrapper for RapidAPI flight searches.
-
-Caches successful flight search responses for 5 minutes (300s) with a bounded
-cache size (`max_entries=256`) while ensuring error/rate-limit (HTTP 429)
-responses are never cached.
-"""
+"""Streamlit TTL caching wrapper for RapidAPI flight searches (never caches errors)."""
 
 from __future__ import annotations
 
@@ -13,8 +8,8 @@ from typing import Any
 
 import streamlit as st
 
-from core.validators import normalize_currency
 from tools.flight_tools import (
+    normalize_currency,
     search_cheapest_dates,
     search_oneway_flights,
     search_roundtrip_flights,
@@ -22,23 +17,19 @@ from tools.flight_tools import (
 
 logger = logging.getLogger(__name__)
 
-CACHE_TTL_SECONDS: int = 300
-CACHE_MAX_ENTRIES: int = 256
+CACHE_TTL_SECONDS = 300
+CACHE_MAX_ENTRIES = 256
 
 
 class _UncacheableAPIError(Exception):
-    """Internal sentinel raised so API error/429 responses bypass st.cache_data."""
+    """Sentinel exception used so error/rate-limit responses skip st.cache_data."""
 
     def __init__(self, result: dict[str, Any]) -> None:
         super().__init__(str(result.get("error", "API error")))
         self.result = result
 
 
-@st.cache_data(
-    ttl=CACHE_TTL_SECONDS,
-    max_entries=CACHE_MAX_ENTRIES,
-    show_spinner=False,
-)
+@st.cache_data(ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES, show_spinner=False)
 def _cached_flight_search(
     trip_type: str,
     from_airport: str,
@@ -50,12 +41,10 @@ def _cached_flight_search(
     _miss_marker: list[bool] | None = None,
     _correlation_id: str | None = None,
 ) -> dict[str, Any] | list[Any]:
-    """Execute a live RapidAPI flight search and cache successful responses only."""
     if _miss_marker is not None:
         _miss_marker.append(True)
 
     extra = {"correlation_id": _correlation_id} if _correlation_id else {}
-
     if trip_type == "One-way" and departure_date is not None:
         result = search_oneway_flights(
             departure_date=departure_date,
@@ -64,11 +53,7 @@ def _cached_flight_search(
             currency=currency,
             **extra,
         )
-    elif (
-        trip_type == "Round-trip"
-        and departure_date is not None
-        and return_date is not None
-    ):
+    elif trip_type == "Round-trip" and departure_date is not None and return_date is not None:
         result = search_roundtrip_flights(
             departure_date=departure_date,
             return_date=return_date,
@@ -88,7 +73,6 @@ def _cached_flight_search(
 
     if isinstance(result, dict) and result.get("error"):
         raise _UncacheableAPIError(result)
-
     return result
 
 
@@ -108,7 +92,7 @@ def execute_flight_search(
     currency: str = "USD",
     correlation_id: str | None = None,
 ) -> tuple[dict[str, Any] | list[Any], bool]:
-    """Run a TTL-cached flight search and return `(raw_result, from_cache)`."""
+    """Run a 5-minute TTL cached flight search and return `(raw_result, from_cache)`."""
     clean_currency = normalize_currency(currency)
     miss_marker: list[bool] = []
     cid = correlation_id or "-"
