@@ -1,4 +1,4 @@
-"""Streamlit TTL caching wrapper for RapidAPI flight searches (never caches errors)."""
+"""Streamlit TTL caching wrapper for flight searches (never caches errors)."""
 
 from __future__ import annotations
 
@@ -38,13 +38,22 @@ def _cached_flight_search(
     return_date: str | None,
     month: str | None,
     currency: str,
+    adults: int | None = None,
+    travel_class: str | None = None,
     _miss_marker: list[bool] | None = None,
     _correlation_id: str | None = None,
 ) -> dict[str, Any] | list[Any]:
     if _miss_marker is not None:
         _miss_marker.append(True)
 
-    extra = {"correlation_id": _correlation_id} if _correlation_id else {}
+    extra: dict[str, Any] = {}
+    if _correlation_id:
+        extra["correlation_id"] = _correlation_id
+    if adults is not None:
+        extra["adults"] = adults
+    if travel_class is not None:
+        extra["travel_class"] = travel_class
+
     if trip_type == "One-way" and departure_date is not None:
         result = search_oneway_flights(
             departure_date=departure_date,
@@ -90,6 +99,8 @@ def execute_flight_search(
     return_date: str | None = None,
     month: str | None = None,
     currency: str = "USD",
+    adults: int | None = None,
+    travel_class: str | None = None,
     correlation_id: str | None = None,
 ) -> tuple[dict[str, Any] | list[Any], bool]:
     """Run a 5-minute TTL cached flight search and return `(raw_result, from_cache)`."""
@@ -106,27 +117,21 @@ def execute_flight_search(
             return_date=return_date,
             month=month,
             currency=clean_currency,
+            adults=adults,
+            travel_class=travel_class,
             _miss_marker=miss_marker,
             _correlation_id=correlation_id,
         )
     except _UncacheableAPIError as error:
         logger.info(
             "Flight search returned uncacheable API error correlation_id=%s trip_type=%s route=%s->%s",
-            cid,
-            trip_type,
-            from_airport,
-            to_airport,
+            cid, trip_type, from_airport, to_airport,
         )
         return error.result, False
 
     from_cache = len(miss_marker) == 0
     logger.info(
         "Flight search completed correlation_id=%s trip_type=%s route=%s->%s currency=%s cache_hit=%s",
-        cid,
-        trip_type,
-        from_airport,
-        to_airport,
-        clean_currency,
-        from_cache,
+        cid, trip_type, from_airport, to_airport, clean_currency, from_cache,
     )
     return result, from_cache

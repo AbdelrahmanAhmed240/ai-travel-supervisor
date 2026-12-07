@@ -1,517 +1,434 @@
-"""Google Flights Live API tools: search, validation, fallback, and result ranking."""
-from __future__ import annotations
-
 import ipaddress
 import logging
 import os
-import time
-from datetime import date
-from typing import Any
+from datetime import date, timedelta
 from urllib.parse import parse_qs, urlparse
 import requests
 from dotenv import load_dotenv
+from config import get_serpapi_key
+
 load_dotenv()
+
 logger = logging.getLogger(__name__)
 
 RAPIDAPI_HOST = "google-flights-live-api.p.rapidapi.com"
 BASE_URL = f"https://{RAPIDAPI_HOST}"
-DEFAULT_TIMEOUT_SECONDS = 60
+SERPAPI_URL = "https://serpapi.com/search.json"
 
-ONEWAY_ENDPOINT = "/api/google_flights/oneway/v1"
-ROUNDTRIP_ENDPOINT = "/api/google_flights/roundtrip/v1"
-CHEAPEST_DATES_ENDPOINT = "/api/google_flights/cheapest_dates/v1"
-ONEWAY_MULTI_AIRPORT_ENDPOINT = "/api/google_flights/oneway_multi_airport/v1"
-ROUNDTRIP_MULTI_AIRPORT_ENDPOINT = "/api/google_flights/roundtrip_multi_airport/v1"
+ONEWAY = "/api/google_flights/oneway/v1"
+ROUNDTRIP = "/api/google_flights/roundtrip/v1"
+CHEAPEST_DATES = "/api/google_flights/cheapest_dates/v1"
+ONEWAY_MULTI = "/api/google_flights/oneway_multi_airport/v1"
+ROUNDTRIP_MULTI = "/api/google_flights/roundtrip_multi_airport/v1"
 
-# ---------------------------------------------------------------------------
-# Validation
-# ---------------------------------------------------------------------------
-def is_valid_iso_date(value: Any, *, allow_past: bool = False) -> bool:
-    """Return whether value is a strict YYYY-MM-DD date and is not in the past."""
-    if not isinstance(value, str):
-        return False
-    cleaned = value.strip()
-    if len(cleaned) != 10 or cleaned.lower() in {"null", "none", "unknown"}:
-        return False
+_CLASS_MAP = {"economy": 1, "premium economy": 2, "business": 3, "first": 4}
+_STATUS_MAP = {
+    429: ("RATE_LIMITED", "Flight search rate limit or quota reached. Please try again later."),
+    401: ("AUTH_ERROR", "Flight API authentication failed. Verify RAPIDAPI_KEY."),
+    403: ("AUTH_ERROR", "Flight API authentication failed. Verify RAPIDAPI_KEY."),
+    400: ("BAD_REQUEST", "Flight search request rejected due to invalid parameters."),
+    404: ("NOT_FOUND", "Flight search endpoint not found."),
+}
+_URL_KEYS = ("buy_link", "booking_url", "booking_link", "deep_link", "share_url", "google_flights_url", "url", "link")
+
+
+def _num(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _validate_date(value, name):
     try:
-        parsed = date.fromisoformat(cleaned)
+        cleaned = value.strip() if isinstance(value, str) else ""
+        if len(cleaned) == 10 and date.fromisoformat(cleaned) >= date.today():
+            return cleaned
     except ValueError:
-        return False
-    return parsed.isoformat() == cleaned and (allow_past or parsed >= date.today())
+        pass
+    raise ValueError(f"{name} must be a valid future YYYY-MM-DD date.")
 
-def validate_future_date(value: str, field_name: str) -> str:
-    """Validate and return a YYYY-MM-DD date that is today or in the future."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} is required.")
-    cleaned = value.strip()
-    if not is_valid_iso_date(cleaned):
-        if len(cleaned) == 10:
-            try:
-                parsed = date.fromisoformat(cleaned)
-            except ValueError:
-                parsed = None
-            if parsed is not None and parsed < date.today():
-                raise ValueError(f"{field_name} cannot be in the past.")
-        raise ValueError(f"{field_name} must use YYYY-MM-DD format.")
-    return cleaned
 
 def validate_date_range(
-    start_date: str,
-    end_date: str,
-    *,
-    start_field: str = "departure_date",
-    end_field: str = "return_date",
-    allow_equal: bool = False,
-) -> tuple[str, str]:
-    start = validate_future_date(start_date, start_field)
-    end = validate_future_date(end_date, end_field)
+    start_date, end_date, *, start_field="departure_date", end_field="return_date", allow_equal=False
+):
+    start = _validate_date(start_date, start_field)
+    end = _validate_date(end_date, end_field)
     if (end < start) if allow_equal else (end <= start):
         raise ValueError(f"{end_field} must be after {start_field}.")
     return start, end
 
-def validate_month(value: str) -> str:
-    """Validate a non-past month in YYYY-MM format."""
-    if not isinstance(value, str):
-        raise ValueError("month must use YYYY-MM format, e.g. 2027-01.")
-    cleaned = value.strip()
+
+def _validate_month(value):
+    cleaned = value.strip() if isinstance(value, str) else ""
     try:
         parsed = date.fromisoformat(f"{cleaned}-01")
-    except ValueError as error:
-        raise ValueError("month must use YYYY-MM format, e.g. 2027-01.") from error
-    if parsed.strftime("%Y-%m") != cleaned:
-        raise ValueError("month must use YYYY-MM format, e.g. 2027-01.")
-    if parsed < date.today().replace(day=1):
-        raise ValueError("month cannot be in the past.")
+    except ValueError as err:
+        raise ValueError("month must use YYYY-MM format, e.g. 2027-01.") from err
+    if parsed.strftime("%Y-%m") != cleaned or parsed < date.today().replace(day=1):
+        raise ValueError("month must be a valid current or future YYYY-MM month.")
     return cleaned
 
-def is_valid_airport_code(value: Any) -> bool:
-    return isinstance(value, str) and len(value.strip()) == 3 and value.strip().isalpha()
 
-def is_valid_airport_list(value: Any) -> bool:
-    return isinstance(value, list) and bool(value) and all(
-        is_valid_airport_code(code) for code in value
-    )
+def _validate_airports(value, name):
+    airports = value if isinstance(value, list) else [value]
+    if not airports or not all(
+        isinstance(c, str) and len(c.strip()) == 3 and c.strip().isalpha() for c in airports
+    ):
+        raise ValueError(f"{name} must contain valid 3-letter airport codes.")
+    cleaned = [c.strip().upper() for c in airports]
+    return cleaned if isinstance(value, list) else cleaned[0]
 
-def validate_airports(value: str | list[str], field_name: str) -> str | list[str]:
-    """Normalize one IATA code or a list of IATA codes."""
-    is_list = isinstance(value, list)
-    airports = value if is_list else [value]
-    if not airports:
-        raise ValueError(f"{field_name} cannot be empty.")
 
-    normalized = []
-    for code in airports:
-        if not isinstance(code, str) or not code.strip():
-            raise ValueError(f"{field_name} must contain valid 3-letter IATA airport codes.")
-        cleaned = code.strip().upper()
-        if len(cleaned) != 3 or not cleaned.isalpha():
-            raise ValueError(f"{field_name} contains an invalid IATA airport code: '{code}'.")
-        normalized.append(cleaned)
-    return normalized if is_list else normalized[0]
-
-def normalize_currency(currency: Any) -> str:
+def normalize_currency(currency):
     if isinstance(currency, str):
-        cleaned = currency.strip().upper()
-        if len(cleaned) == 3 and cleaned.isalpha():
-            return cleaned
-    raise ValueError(
-        f"Invalid currency code: '{currency}'. "
-        "Provide a 3-letter ISO currency code such as USD, EUR, or EGP."
-    )
+        code = currency.strip().upper()
+        if len(code) == 3 and code.isalpha():
+            return code
+    raise ValueError(f"Invalid currency code: '{currency}'. Provide a 3-letter ISO code like USD or EGP.")
 
-# Keep these aliases for existing imports.
-_validate_date = validate_future_date
-_validate_month = validate_month
-_validate_airports = validate_airports
 
-def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
-    normalized = dict(filters)
-    if "currency" in normalized:
-        normalized["currency"] = normalize_currency(normalized["currency"])
-    return normalized
+def _payload(**kwargs):
+    kwargs.pop("correlation_id", None)
+    data = {k: v for k, v in kwargs.items() if v is not None}
+    if "max_price" in data and (_num(data["max_price"]) is None or _num(data["max_price"]) <= 0):
+        data.pop("max_price")
+    if "currency" in data:
+        data["currency"] = normalize_currency(data["currency"])
+    return data
 
-# ---------------------------------------------------------------------------
-# API requests and errors
-# ---------------------------------------------------------------------------
-def _classify_http_status(status_code: int | None) -> tuple[str, str]:
-    messages = {
-        429: (
-            "RATE_LIMITED",
-            "Flight search rate limit or monthly API quota reached. "
-            "Please try again later or check your RapidAPI plan.",
-        ),
-        401: ("AUTH_ERROR", "Flight API authentication failed. Please verify your RAPIDAPI_KEY."),
-        403: ("AUTH_ERROR", "Flight API authentication failed. Please verify your RAPIDAPI_KEY."),
-        400: (
-            "BAD_REQUEST",
-            "The flight search request was rejected due to invalid search parameters.",
-        ),
-        404: ("NOT_FOUND", "The requested flight search endpoint was not found."),
-    }
-    if status_code in messages:
-        return messages[status_code]
-    if status_code is not None and 500 <= status_code < 600:
-        return (
-            "UPSTREAM_ERROR",
-            "The flight search provider is temporarily unavailable. Please try again shortly.",
-        )
-    return (
-        "UPSTREAM_ERROR",
-        "The flight search provider returned an unexpected error. Please try again.",
-    )
 
-def _get_request_headers() -> dict[str, str]:
-    api_key = (os.getenv("RAPIDAPI_KEY") or "").strip()
-    if not api_key:
+def _headers():
+    key = (os.getenv("RAPIDAPI_KEY") or "").strip()
+    if not key:
         raise ValueError("RAPIDAPI_KEY is missing. Add it to your .env file.")
-    return {
-        "x-rapidapi-key": api_key,
-        "x-rapidapi-host": RAPIDAPI_HOST,
-        "Content-Type": "application/json",
-    }
+    return {"x-rapidapi-key": key, "x-rapidapi-host": RAPIDAPI_HOST, "Content-Type": "application/json"}
 
-def _send_primary_flight_request(
-    endpoint: str,
-    payload: dict[str, Any],
-    *,
-    correlation_id: str | None = None,
-) -> dict[str, Any] | list[Any]:
-    """Send one request to RapidAPI and return data or a structured error."""
-    if not endpoint:
-        raise ValueError("API endpoint is not configured.")
 
-    headers = _get_request_headers()
-    cid = correlation_id or "-"
-    started = time.perf_counter()
+def _send_primary_request(endpoint, payload):
     try:
-        response = requests.post(
-            BASE_URL + endpoint,
-            headers=headers,
-            json=payload,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
-        )
+        response = requests.post(BASE_URL + endpoint, headers=_headers(), json=payload, timeout=25)
         response.raise_for_status()
-        result = response.json()
-        logger.info(
-            "Flight API succeeded correlation_id=%s endpoint=%s status=%s duration_ms=%.1f",
-            cid, endpoint, response.status_code, (time.perf_counter() - started) * 1000,
-        )
-        return result
-
-    except requests.exceptions.Timeout:
-        logger.warning(
-            "Flight API timed out correlation_id=%s endpoint=%s duration_ms=%.1f",
-            cid, endpoint, (time.perf_counter() - started) * 1000,
-        )
-        return {"error": "Flight API request timed out. Please try again.", "error_code": "TIMEOUT"}
-
-    except requests.exceptions.HTTPError as error:
-        response = error.response
-        status = response.status_code if response is not None else None
-        code, message = _classify_http_status(status)
-        result = {"error": message, "error_code": code}
-        if status is not None:
-            result["status_code"] = status
-        if response is not None:
-            retry_after = response.headers.get("Retry-After")
-            if retry_after:
-                result["retry_after"] = retry_after
-        logger.warning(
-            "Flight API HTTP error correlation_id=%s endpoint=%s status=%s duration_ms=%.1f",
-            cid, endpoint, status, (time.perf_counter() - started) * 1000,
-        )
-        return result
-
-    except requests.exceptions.RequestException as error:
-        logger.warning(
-            "Flight API connection error correlation_id=%s endpoint=%s duration_ms=%.1f error_type=%s",
-            cid, endpoint, (time.perf_counter() - started) * 1000, type(error).__name__,
-        )
-        return {
-            "error": "Flight API connection failed. Check your network and try again.",
-            "error_code": "CONNECTION_ERROR",
-        }
-
-    except ValueError:
-        logger.warning(
-            "Flight API invalid JSON correlation_id=%s endpoint=%s duration_ms=%.1f",
-            cid, endpoint, (time.perf_counter() - started) * 1000,
-        )
-        return {
-            "error": "Flight search provider returned an invalid response.",
-            "error_code": "INVALID_RESPONSE",
-        }
-
-def fallback_flight_search(
-    endpoint: str,
-    payload: dict[str, Any],
-) -> dict[str, Any] | list[Any]:
-    """Call the optional secondary provider configured by FLIGHT_FALLBACK_URL."""
-    fallback_url = (os.getenv("FLIGHT_FALLBACK_URL") or "").strip()
-    if not fallback_url:
-        return {
-            "error": "Flight fallback provider is not configured yet.",
-            "error_code": "FALLBACK_NOT_CONFIGURED",
-            "fallback_configured": False,
-        }
-
-    headers = {"Content-Type": "application/json"}
-    fallback_key = (os.getenv("FLIGHT_FALLBACK_KEY") or "").strip()
-    if fallback_key:
-        headers["X-API-Key"] = fallback_key
-    try:
-        response = requests.post(
-            fallback_url.rstrip("/") + endpoint,
-            headers=headers,
-            json=payload,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
+        logger.info("Flight API succeeded provider=rapidapi endpoint=%s", endpoint)
         return response.json()
-    except requests.exceptions.RequestException:
-        return {
-            "error": "Flight fallback provider request failed.",
-            "error_code": "FALLBACK_ERROR",
-            "fallback_configured": True,
-        }
-    except ValueError:
-        return {
-            "error": "Flight fallback provider returned an invalid JSON response.",
-            "error_code": "FALLBACK_ERROR",
-            "fallback_configured": True,
-        }
+    except ValueError as err:
+        return {"error": str(err), "error_code": "INVALID_RESPONSE"}
+    except requests.exceptions.Timeout:
+        return {"error": "Flight API request timed out.", "error_code": "TIMEOUT"}
+    except requests.exceptions.HTTPError as err:
+        resp = err.response
+        status = resp.status_code if resp is not None else None
+        code, msg = _STATUS_MAP.get(status, ("UPSTREAM_ERROR", "Flight API returned an HTTP error."))
+        res = {"error": msg, "error_code": code}
+        if status is not None:
+            res["status_code"] = status
+        return res
+    except requests.exceptions.RequestException as err:
+        return {"error": f"Flight API connection failed: {err}", "error_code": "CONNECTION_ERROR"}
 
-def _should_try_fallback(result: Any) -> bool:
-    if result == [] or (isinstance(result, dict) and not result):
-        return True
-    if not isinstance(result, dict) or not result.get("error"):
-        return False
-    return result.get("error_code") in {
-        "UPSTREAM_ERROR", "TIMEOUT", "CONNECTION_ERROR",
-        "RATE_LIMITED", "INVALID_RESPONSE", "NOT_FOUND",
-    }
 
-def _send_flight_request(
-    endpoint: str,
-    payload: dict[str, Any],
-    *,
-    correlation_id: str | None = None,
-) -> dict[str, Any] | list[Any]:
-    primary = _send_primary_flight_request(
-        endpoint, payload, correlation_id=correlation_id
-    )
-    if not _should_try_fallback(primary):
+def _fmt_duration(minutes):
+    val = _num(minutes)
+    if val is None or val <= 0:
+        return "N/A"
+    hrs, mins = divmod(int(round(val)), 60)
+    if hrs and mins:
+        return f"{hrs} hr {mins} min"
+    return f"{hrs} hr" if hrs else f"{mins} min"
+
+
+def _search_serpapi(endpoint, payload):
+    api_key = get_serpapi_key("FLIGHT_FALLBACK_URL")
+    if not api_key:
+        return {"error": "SerpApi fallback is not configured.", "error_code": "FALLBACK_NOT_CONFIGURED"}
+
+    dep = ",".join(payload["from_airport"]) if isinstance(payload["from_airport"], list) else payload["from_airport"]
+    arr = ",".join(payload["to_airport"]) if isinstance(payload["to_airport"], list) else payload["to_airport"]
+    is_calendar = endpoint == CHEAPEST_DATES
+    is_roundtrip = endpoint in (ROUNDTRIP, ROUNDTRIP_MULTI)
+    currency = payload.get("currency", "USD")
+
+    if is_calendar:
+        month = payload.get("month")
+        start_date = (
+            date.fromisoformat(f"{month}-01")
+            if month
+            else date.fromisoformat(payload.get("departure_date_from", (date.today() + timedelta(days=7)).isoformat()))
+        )
+        outbound_dt = max(start_date, date.today())
+        params = {
+            "engine": "google_flights_calendar",
+            "departure_id": dep,
+            "arrival_id": arr,
+            "type": "1" if payload.get("nights") else "2",
+            "outbound_date": outbound_dt.isoformat(),
+        }
+        if payload.get("nights"):
+            params["return_date"] = (outbound_dt + timedelta(days=int(payload["nights"]))).isoformat()
+    else:
+        params = {
+            "engine": "google_flights",
+            "departure_id": dep,
+            "arrival_id": arr,
+            "type": "1" if is_roundtrip else "2",
+            "outbound_date": payload["departure_date"],
+        }
+        if is_roundtrip:
+            params["return_date"] = payload["return_date"]
+        tclass = str(payload.get("travel_class") or "").strip().lower()
+        if tclass in _CLASS_MAP:
+            params["travel_class"] = _CLASS_MAP[tclass]
+        max_stops = payload.get("max_stops")
+        if isinstance(max_stops, int) and 0 <= max_stops <= 2:
+            params["stops"] = max_stops + 1
+        if payload.get("max_price") is not None and int(payload["max_price"]) > 0:
+            params["max_price"] = int(payload["max_price"])
+
+    params.update({"api_key": api_key, "currency": currency, "hl": "en"})
+    if payload.get("adults"):
+        params["adults"] = int(payload["adults"])
+
+    try:
+        response = requests.get(SERPAPI_URL, params=params, timeout=25)
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError) as err:
+        return {"error": f"SerpApi request failed: {err}", "error_code": "FALLBACK_ERROR"}
+
+    if not isinstance(data, dict) or data.get("error"):
+        msg = data.get("error") if isinstance(data, dict) else "Invalid response"
+        return {"error": f"SerpApi flights error: {msg}", "error_code": "FALLBACK_ERROR"}
+
+    search_url = extract_booking_url(data.get("search_metadata") or {})
+    if is_calendar:
+        prices = [p for p in data.get("prices", []) if isinstance(p, dict) and _num(p.get("price")) is not None]
+        if payload.get("month"):
+            prefix = payload["month"]
+            in_month = [p for p in prices if str(p.get("outbound_date") or "").startswith(prefix)]
+            if in_month:
+                prices = in_month
+        dates = [
+            {
+                "departure_date": item.get("outbound_date"),
+                "return_date": item.get("return_date"),
+                "price": item.get("price"),
+                "buy_link": search_url,
+            }
+            for item in prices
+        ]
+        return {"provider": "serpapi", "currency": currency, "nights": payload.get("nights"), "dates": dates, "dates_searched": len(dates)}
+
+    results = []
+    for item in data.get("best_flights", []) + data.get("other_flights", []):
+        legs = item.get("flights", [])
+        price_val = _num(item.get("price"))
+        if not legs or price_val is None:
+            continue
+        first, last = legs[0], legs[-1]
+        airlines = " / ".join(dict.fromkeys(leg.get("airline") for leg in legs if leg.get("airline"))) or "Unknown airline"
+        flight_nums = " / ".join(str(leg.get("flight_number")) for leg in legs if leg.get("flight_number"))
+        mins = _num(item.get("total_duration"))
+        dur_secs = int(mins * 60) if mins is not None else None
+        dur_text = _fmt_duration(mins)
+        stops = len(item.get("layovers", [])) if isinstance(item.get("layovers"), list) else max(0, len(legs) - 1)
+        dep_time = first.get("departure_airport", {}).get("time") or ""
+        arr_time = last.get("arrival_airport", {}).get("time") or ""
+        price_str = f"{currency} {int(price_val) if price_val.is_integer() else round(price_val, 2)}"
+        link = extract_booking_url(item) or search_url
+
+        rec = {
+            "provider": "serpapi",
+            "from_airport": first.get("departure_airport", {}).get("id") or dep,
+            "to_airport": last.get("arrival_airport", {}).get("id") or arr,
+            "currency": currency,
+            "flight_number": flight_nums or None,
+            "booking_token": item.get("booking_token"),
+            "departure_token": item.get("departure_token"),
+            "buy_link": link,
+        }
+        if is_roundtrip:
+            rec.update({
+                "total_price": price_str,
+                "total_price_as_number": price_val,
+                "total_duration_seconds": dur_secs,
+                "total_stops": stops,
+                "departure_flight_airline": airlines,
+                "departure_flight_departure_description": dep_time,
+                "departure_flight_arrival_description": arr_time,
+                "departure_flight_duration": dur_text,
+                "departure_flight_stops": stops,
+            })
+        else:
+            rec.update({
+                "airline": airlines,
+                "price": price_str,
+                "price_as_number": price_val,
+                "duration": dur_text,
+                "duration_seconds": dur_secs,
+                "stops": stops,
+                "departure_description": dep_time,
+                "arrival_description": arr_time,
+            })
+        results.append(rec)
+    return results
+
+
+def _fallback_flight_search(endpoint, payload):
+    fb_url = (os.getenv("FLIGHT_FALLBACK_URL") or "").strip()
+    if fb_url.lower().startswith(("http://", "https://")):
+        headers = {"Content-Type": "application/json"}
+        fb_key = (os.getenv("FLIGHT_FALLBACK_KEY") or "").strip()
+        if fb_key:
+            headers["X-API-Key"] = fb_key
+        try:
+            resp = requests.post(fb_url.rstrip("/") + endpoint, headers=headers, json=payload, timeout=25)
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.RequestException, ValueError) as err:
+            return {"error": f"Custom flight fallback failed: {err}", "error_code": "FALLBACK_ERROR"}
+    return _search_serpapi(endpoint, payload)
+
+
+def _send_flight_request(endpoint, payload):
+    primary = _send_primary_request(endpoint, payload)
+    if isinstance(primary, dict) and primary.get("error"):
+        if primary.get("status_code") in (400, 401, 403):
+            return primary
+    elif primary:
         return primary
 
-    fallback_url = (os.getenv("FLIGHT_FALLBACK_URL") or "").strip()
-    if fallback_url:
-        fallback = fallback_flight_search(endpoint, payload)
-        if not (isinstance(fallback, dict) and fallback.get("error")):
-            return fallback
-    elif isinstance(primary, dict) and primary.get("error"):
+    fallback = _fallback_flight_search(endpoint, payload)
+    if isinstance(fallback, dict) and fallback.get("error"):
+        if fallback.get("error_code") == "FALLBACK_NOT_CONFIGURED" and isinstance(primary, dict) and primary.get("error"):
+            return {**primary, "fallback_note": fallback["error"]}
         return {
-            **primary,
-            "fallback_note": "Flight fallback provider is not configured yet.",
+            "error": "Both flight providers failed.",
+            "error_code": "ALL_PROVIDERS_FAILED",
+            "primary_error": primary.get("error") if isinstance(primary, dict) else None,
+            "fallback_error": fallback["error"],
         }
-    elif primary == []:
-        return {
-            "error": "No flights returned by primary provider and fallback is not configured yet.",
-            "error_code": "NO_RESULTS_AND_NO_FALLBACK",
-        }
-    return primary
+    if not fallback or (isinstance(fallback, dict) and not fallback.get("dates")):
+        return {"error": "No flight results were found from either provider.", "error_code": "NO_RESULTS"}
 
-# ---------------------------------------------------------------------------
-# Five public search functions
-# ---------------------------------------------------------------------------
-def search_oneway_flights(
-    departure_date: str,
-    from_airport: str,
-    to_airport: str,
-    **filters: Any,
-) -> dict[str, Any] | list[Any]:
-    correlation_id = filters.pop("correlation_id", None)
-    departure_date = validate_future_date(departure_date, "departure_date")
-    from_airport = str(validate_airports(from_airport, "from_airport"))
-    to_airport = str(validate_airports(to_airport, "to_airport"))
-    payload = {
-        "departure_date": departure_date,
-        "from_airport": from_airport,
-        "to_airport": to_airport,
-        **_normalize_filters(filters),
-    }
-    return _send_flight_request(ONEWAY_ENDPOINT, payload, correlation_id=correlation_id)
+    logger.info("Flight search served by fallback provider=serpapi endpoint=%s", endpoint)
+    return fallback
 
-def search_roundtrip_flights(
-    departure_date: str,
-    return_date: str,
-    from_airport: str,
-    to_airport: str,
-    **filters: Any,
-) -> dict[str, Any] | list[Any]:
-    correlation_id = filters.pop("correlation_id", None)
-    departure_date, return_date = validate_date_range(
-        departure_date, return_date,
-        start_field="departure_date", end_field="return_date",
+
+def search_oneway_flights(departure_date, from_airport, to_airport, **filters):
+    payload = _payload(
+        departure_date=_validate_date(departure_date, "departure_date"),
+        from_airport=_validate_airports(from_airport, "from_airport"),
+        to_airport=_validate_airports(to_airport, "to_airport"),
+        **filters,
     )
-    from_airport = str(validate_airports(from_airport, "from_airport"))
-    to_airport = str(validate_airports(to_airport, "to_airport"))
-    payload = {
-        "departure_date": departure_date,
-        "return_date": return_date,
-        "from_airport": from_airport,
-        "to_airport": to_airport,
-        **_normalize_filters(filters),
-    }
-    return _send_flight_request(ROUNDTRIP_ENDPOINT, payload, correlation_id=correlation_id)
+    return _send_flight_request(ONEWAY, payload)
 
-def search_cheapest_dates(
-    from_airport: str,
-    to_airport: str,
-    **filters: Any,
-) -> dict[str, Any] | list[Any]:
-    correlation_id = filters.pop("correlation_id", None)
-    from_airport = str(validate_airports(from_airport, "from_airport"))
-    to_airport = str(validate_airports(to_airport, "to_airport"))
-    options = _normalize_filters(filters)
 
-    month = options.get("month")
-    date_from = options.get("departure_date_from")
-    date_to = options.get("departure_date_to")
-    if month and (date_from or date_to):
-        raise ValueError("Provide either month or a date range, not both.")
-    if month:
-        options["month"] = validate_month(month)
-    if bool(date_from) != bool(date_to):
-        raise ValueError("Provide both departure_date_from and departure_date_to.")
-    if date_from and date_to:
-        options["departure_date_from"], options["departure_date_to"] = validate_date_range(
-            date_from, date_to,
-            start_field="departure_date_from",
-            end_field="departure_date_to",
-            allow_equal=True,
+def search_roundtrip_flights(departure_date, return_date, from_airport, to_airport, **filters):
+    dep, ret = validate_date_range(departure_date, return_date)
+    payload = _payload(
+        departure_date=dep,
+        return_date=ret,
+        from_airport=_validate_airports(from_airport, "from_airport"),
+        to_airport=_validate_airports(to_airport, "to_airport"),
+        **filters,
+    )
+    return _send_flight_request(ROUNDTRIP, payload)
+
+
+def search_cheapest_dates(from_airport, to_airport, **filters):
+    if filters.get("month"):
+        filters["month"] = _validate_month(filters["month"])
+    if filters.get("departure_date_from") and filters.get("departure_date_to"):
+        filters["departure_date_from"], filters["departure_date_to"] = validate_date_range(
+            filters["departure_date_from"], filters["departure_date_to"],
+            start_field="departure_date_from", end_field="departure_date_to", allow_equal=True,
         )
+    payload = _payload(
+        from_airport=_validate_airports(from_airport, "from_airport"),
+        to_airport=_validate_airports(to_airport, "to_airport"),
+        **filters,
+    )
+    return _send_flight_request(CHEAPEST_DATES, payload)
 
-    payload = {"from_airport": from_airport, "to_airport": to_airport, **options}
-    return _send_flight_request(
-        CHEAPEST_DATES_ENDPOINT, payload, correlation_id=correlation_id
-    )
 
-def search_oneway_multi_airport(
-    departure_date: str,
-    from_airport: str | list[str],
-    to_airport: str | list[str],
-    **filters: Any,
-) -> dict[str, Any] | list[Any]:
-    correlation_id = filters.pop("correlation_id", None)
-    payload = {
-        "departure_date": validate_future_date(departure_date, "departure_date"),
-        "from_airport": validate_airports(from_airport, "from_airport"),
-        "to_airport": validate_airports(to_airport, "to_airport"),
-        **_normalize_filters(filters),
-    }
-    return _send_flight_request(
-        ONEWAY_MULTI_AIRPORT_ENDPOINT, payload, correlation_id=correlation_id
+def search_oneway_multi_airport(departure_date, from_airport, to_airport, **filters):
+    payload = _payload(
+        departure_date=_validate_date(departure_date, "departure_date"),
+        from_airport=_validate_airports(from_airport, "from_airport"),
+        to_airport=_validate_airports(to_airport, "to_airport"),
+        **filters,
     )
+    return _send_flight_request(ONEWAY_MULTI, payload)
 
-def search_roundtrip_multi_airport(
-    departure_date: str,
-    return_date: str,
-    from_airport: str | list[str],
-    to_airport: str | list[str],
-    **filters: Any,
-) -> dict[str, Any] | list[Any]:
-    correlation_id = filters.pop("correlation_id", None)
-    departure_date, return_date = validate_date_range(
-        departure_date, return_date,
-        start_field="departure_date", end_field="return_date",
+
+def search_roundtrip_multi_airport(departure_date, return_date, from_airport, to_airport, **filters):
+    dep, ret = validate_date_range(departure_date, return_date)
+    payload = _payload(
+        departure_date=dep,
+        return_date=ret,
+        from_airport=_validate_airports(from_airport, "from_airport"),
+        to_airport=_validate_airports(to_airport, "to_airport"),
+        **filters,
     )
-    payload = {
-        "departure_date": departure_date,
-        "return_date": return_date,
-        "from_airport": validate_airports(from_airport, "from_airport"),
-        "to_airport": validate_airports(to_airport, "to_airport"),
-        **_normalize_filters(filters),
-    }
-    return _send_flight_request(
-        ROUNDTRIP_MULTI_AIRPORT_ENDPOINT, payload, correlation_id=correlation_id
-    )
+    return _send_flight_request(ROUNDTRIP_MULTI, payload)
+
 
 # ---------------------------------------------------------------------------
-# Booking URL extraction and flight result processing
+# URL safety & result normalization helpers (used by app.py, tools/hotel_tools.py)
 # ---------------------------------------------------------------------------
-_BOOKING_URL_KEYS = (
-    "buy_link", "booking_url", "booking_link", "deep_link",
-    "share_url", "url", "link",
-)
-_BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
-
-def is_valid_http_url(url: Any) -> bool:
-    """Allow public HTTP(S) URLs; reject malformed, local, and private targets."""
+def is_valid_http_url(url):
     if not isinstance(url, str):
         return False
     candidate = url.strip()
-    if not candidate or any(char.isspace() for char in candidate):
+    if not candidate or any(ch.isspace() for ch in candidate):
         return False
     try:
         parsed = urlparse(candidate)
-        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
     except ValueError:
         return False
-
-    if parsed.scheme.lower() not in {"http", "https"}:
+    if parsed.scheme.lower() not in {"http", "https"} or parsed.username is not None or parsed.password is not None:
         return False
-    if parsed.username is not None or parsed.password is not None:
+    if not host or host in {"localhost", "localhost.localdomain"} or ".." in host:
         return False
-    if not hostname or hostname in _BLOCKED_HOSTNAMES or ".." in hostname:
-        return False
-
     try:
-        address = ipaddress.ip_address(hostname)
+        ip = ipaddress.ip_address(host)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
     except ValueError:
-        return "." in hostname and all(hostname.split("."))
-    return not (
-        address.is_private or address.is_loopback or address.is_link_local
-        or address.is_multicast or address.is_reserved or address.is_unspecified
-    )
+        return "." in host and all(host.split("."))
 
-def _collect_url_candidates(record: Any, *, depth: int = 0) -> list[str]:
+
+def _collect_urls(record, depth=0):
     if depth > 4:
         return []
-    found = []
+    urls = []
     if isinstance(record, dict):
-        found.extend(
-            value.strip()
-            for key in _BOOKING_URL_KEYS
-            if isinstance((value := record.get(key)), str) and value.strip()
-        )
-        for value in record.values():
-            if isinstance(value, (dict, list)):
-                found.extend(_collect_url_candidates(value, depth=depth + 1))
+        urls.extend(v.strip() for k in _URL_KEYS if isinstance((v := record.get(k)), str) and v.strip())
+        for v in record.values():
+            if isinstance(v, (dict, list)):
+                urls.extend(_collect_urls(v, depth + 1))
     elif isinstance(record, list):
         for item in record:
             if isinstance(item, (dict, list)):
-                found.extend(_collect_url_candidates(item, depth=depth + 1))
-    return found
+                urls.extend(_collect_urls(item, depth + 1))
+    return urls
 
-def extract_booking_url(record: Any) -> str | None:
-    """Return the first safe HTTPS URL, otherwise the first safe HTTP URL."""
+
+def extract_booking_url(record):
     http_urls = []
-    for candidate in _collect_url_candidates(record):
-        if is_valid_http_url(candidate):
-            if candidate.lower().startswith("https://"):
-                return candidate
-            http_urls.append(candidate)
+    for url in _collect_urls(record):
+        if is_valid_http_url(url):
+            if url.lower().startswith("https://"):
+                return url
+            http_urls.append(url)
     return http_urls[0] if http_urls else None
 
-def extract_currency_from_flight(
-    flight: dict[str, Any], default_currency: str = ""
-) -> str:
+
+def extract_currency_from_flight(flight, default_currency=""):
     buy_link = flight.get("buy_link")
     if isinstance(buy_link, str) and "curr=" in buy_link:
         try:
-            values = parse_qs(urlparse(buy_link).query).get("curr")
-            if values and len(values[0]) == 3 and values[0].isalpha():
-                return values[0].upper()
+            vals = parse_qs(urlparse(buy_link).query).get("curr")
+            if vals and len(vals[0]) == 3 and vals[0].isalpha():
+                return vals[0].upper()
         except ValueError:
             pass
     explicit = flight.get("currency")
@@ -519,189 +436,112 @@ def extract_currency_from_flight(
         return explicit.strip().upper()
     return default_currency.upper() if default_currency else ""
 
-def _as_number(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return None
 
-def _first_number(flight: dict[str, Any], *keys: str) -> float | None:
+def _flight_metric(flight, *keys):
     for key in keys:
-        num = _as_number(flight.get(key))
-        if num is not None:
-            return num
+        val = _num(flight.get(key))
+        if val is not None:
+            return val
     return None
 
-def _get_flight_price(flight: dict[str, Any]) -> float | None:
-    return _first_number(flight, "price_as_number", "total_price_as_number")
 
-def _get_flight_duration(flight: dict[str, Any]) -> float | None:
-    return _first_number(flight, "duration_seconds", "total_duration_seconds")
-
-def _get_flight_stops(flight: dict[str, Any]) -> float | None:
-    return _first_number(flight, "stops", "total_stops")
-
-def _safe_numeric(value: Any, default: float = float("inf")) -> float:
-    num = _as_number(value)
-    return num if num is not None else default
-
-def _flight_dedup_key(flight: dict[str, Any]) -> tuple[Any, ...]:
-    buy_link = flight.get("buy_link")
-    if isinstance(buy_link, str) and buy_link.strip():
-        return ("buy_link", buy_link.strip())
-    return (
-        "fields",
-        flight.get("airline") or flight.get("departure_flight_airline"),
-        flight.get("return_flight_airline"),
-        flight.get("from_airport"),
-        flight.get("to_airport"),
-        _get_flight_price(flight),
-        _get_flight_duration(flight),
-        _get_flight_stops(flight),
-        flight.get("departure_description") or flight.get("departure_flight_departure_description"),
-        flight.get("arrival_description") or flight.get("departure_flight_arrival_description"),
-        flight.get("return_flight_departure_description"),
-        flight.get("return_flight_arrival_description"),
-    )
-
-def deduplicate_flights(flights: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen = set()
-    unique = []
-    for flight in flights:
-        key = _flight_dedup_key(flight)
+def _dedup_flights(flights):
+    seen, unique = set(), []
+    for f in flights:
+        token = f.get("booking_token") or f.get("departure_token")
+        if isinstance(token, str) and token.strip():
+            key = ("tok", token.strip())
+        else:
+            key = (
+                f.get("airline") or f.get("departure_flight_airline"),
+                f.get("flight_number"),
+                f.get("from_airport"),
+                f.get("to_airport"),
+                _flight_metric(f, "price_as_number", "total_price_as_number"),
+                _flight_metric(f, "duration_seconds", "total_duration_seconds"),
+                _flight_metric(f, "stops", "total_stops"),
+                f.get("departure_description") or f.get("departure_flight_departure_description"),
+                f.get("arrival_description") or f.get("departure_flight_arrival_description"),
+            )
         if key not in seen:
             seen.add(key)
-            unique.append(flight)
+            unique.append(f)
     return unique
 
-def filter_flights(
-    flights: list[dict[str, Any]],
-    *,
-    direct_only: bool = False,
-    max_price: float | None = None,
-) -> list[dict[str, Any]]:
-    filtered = []
-    for flight in flights:
-        if direct_only and _get_flight_stops(flight) != 0:
-            continue
-        if max_price is not None and max_price > 0:
-            price = _get_flight_price(flight)
-            if price is None or price > max_price:
-                continue
-        filtered.append(flight)
-    return filtered
 
-def rank_flight_results(
-    result: Any,
-    limit: int | None = 5,
-    *,
-    direct_only: bool = False,
-    max_price: float | None = None,
-) -> dict[str, Any]:
-    """Deduplicate, filter, and rank flights by price, duration, then stops."""
+def rank_flight_results(result, limit=5, *, direct_only=False, max_price=None):
     if isinstance(result, dict) and result.get("error"):
         return result
     if not isinstance(result, list):
         return {"error": "Unexpected flight API response", "result": result}
 
-    flights = deduplicate_flights([
-        flight for flight in result
-        if isinstance(flight, dict) and _get_flight_price(flight) is not None
+    flights = _dedup_flights([
+        f for f in result
+        if isinstance(f, dict) and _flight_metric(f, "price_as_number", "total_price_as_number") is not None
     ])
+    if direct_only:
+        flights = [f for f in flights if _flight_metric(f, "stops", "total_stops") == 0]
+    if max_price is not None and max_price > 0:
+        flights = [f for f in flights if (_flight_metric(f, "price_as_number", "total_price_as_number") or float("inf")) <= max_price]
     if not flights:
-        return {
-            "error": "No valid flight results with numeric prices.",
-            "total_results": len(result),
-        }
+        return {"error": "No flights matched your filters or returned numeric prices.", "total_results": 0}
 
-    flights = filter_flights(flights, direct_only=direct_only, max_price=max_price)
-    if not flights:
-        return {
-            "error": "No flights matched your filters (direct-only / maximum price).",
-            "total_results": 0,
-        }
+    def _p(f): return _flight_metric(f, "price_as_number", "total_price_as_number")
+    def _d(f): return _flight_metric(f, "duration_seconds", "total_duration_seconds")
+    def _s(f): return _flight_metric(f, "stops", "total_stops")
 
-    cheapest = min(flights, key=lambda flight: _get_flight_price(flight))
-    with_duration = [flight for flight in flights if _get_flight_duration(flight) is not None]
-    shortest = min(with_duration, key=lambda flight: _get_flight_duration(flight)) if with_duration else None
-    direct = [flight for flight in flights if _get_flight_stops(flight) == 0]
-    ranked = sorted(
-        flights,
-        key=lambda flight: (
-            _safe_numeric(_get_flight_price(flight)),
-            _safe_numeric(_get_flight_duration(flight)),
-            _safe_numeric(_get_flight_stops(flight)),
-        ),
-    )
+    with_dur = [f for f in flights if _d(f) is not None]
+    direct = [f for f in flights if _s(f) == 0]
+    ranked = sorted(flights, key=lambda f: (_p(f) or float("inf"), _d(f) or float("inf"), _s(f) or float("inf")))
+    providers = list(dict.fromkeys(str(f.get("provider") or "rapidapi") for f in flights))
     return {
         "total_results": len(flights),
+        "provider": providers[0] if len(providers) == 1 else ", ".join(providers),
         "ranking_rule": "Price first, then duration, then stops",
-        "cheapest_flight": cheapest,
-        "shortest_flight": shortest,
+        "cheapest_flight": min(flights, key=_p),
+        "shortest_flight": min(with_dur, key=_d) if with_dur else None,
         "direct_flights_available": bool(direct),
         "direct_flights_count": len(direct),
         "top_options": ranked if limit is None else ranked[:limit],
-        "important_instruction": (
-            "Use these calculated rankings exactly. Do not recalculate or invent prices, "
-            "durations, stops, or currencies. For every flight option presented, include "
-            "its exact `buy_link` URL as a Markdown link when available."
-        ),
     }
 
-def normalize_cheapest_dates_results(
-    raw_result: Any,
-    default_currency: str = "USD",
-) -> dict[str, Any]:
-    """Normalize cheapest-date data and retain each date's exact booking URL."""
+
+def normalize_cheapest_dates_results(raw_result, default_currency="USD"):
     if isinstance(raw_result, dict) and raw_result.get("error"):
         return raw_result
     if not isinstance(raw_result, dict):
         return {"error": "Unexpected cheapest-dates API response.", "result": raw_result}
 
     currency = str(raw_result.get("currency") or default_currency)
-    raw_dates = raw_result.get("dates")
-    if not isinstance(raw_dates, list):
-        raw_dates = []
-
-    dates = []
-    urls_by_date = {}
+    raw_dates = raw_result.get("dates") if isinstance(raw_result.get("dates"), list) else []
+    dates, urls = [], {}
     for item in raw_dates:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or _num(item.get("price")) is None:
             continue
-        price = item.get("price")
-        if not isinstance(price, (int, float)) or isinstance(price, bool):
-            continue
-        departure = item.get("departure_date")
-        returning = item.get("return_date")
+        dep, ret = item.get("departure_date"), item.get("return_date")
         link = extract_booking_url(item)
-        if link and departure:
-            urls_by_date[(departure, returning)] = link
-        dates.append({
-            "departure_date": departure,
-            "return_date": returning,
-            "price": price,
-            "currency": currency,
-            "buy_link": link,
-        })
-    dates.sort(key=lambda item: item["price"])
+        if link and dep:
+            urls[(dep, ret)] = link
+        dates.append({"departure_date": dep, "return_date": ret, "price": item["price"], "currency": currency, "buy_link": link})
+    dates.sort(key=lambda x: x["price"])
 
     raw_cheapest = raw_result.get("cheapest")
     cheapest = None
     if isinstance(raw_cheapest, dict) and raw_cheapest.get("price") is not None:
-        departure = raw_cheapest.get("departure_date")
-        returning = raw_cheapest.get("return_date")
+        dep, ret = raw_cheapest.get("departure_date"), raw_cheapest.get("return_date")
         cheapest = {
-            "departure_date": departure,
-            "return_date": returning,
+            "departure_date": dep,
+            "return_date": ret,
             "price": raw_cheapest.get("price"),
             "currency": currency,
-            "buy_link": extract_booking_url(raw_cheapest)
-            or urls_by_date.get((departure, returning)),
+            "buy_link": extract_booking_url(raw_cheapest) or urls.get((dep, ret)),
         }
     elif dates:
         cheapest = dates[0]
 
     return {
         "currency": currency,
+        "provider": raw_result.get("provider", "rapidapi"),
         "trip_type": raw_result.get("trip_type"),
         "nights": raw_result.get("nights"),
         "dates_searched": raw_result.get("dates_searched", len(raw_dates)),

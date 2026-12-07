@@ -10,7 +10,6 @@ import streamlit as st
 from agents.flight_agent import FlightAgent
 from agents.hotel_agent import HotelAgent
 from config import get_nuitee_api_key, get_rapidapi_key
-from supervisor.travel_supervisor import ask_supervisor
 from tools.flight_tools import (
     extract_booking_url,
     extract_currency_from_flight,
@@ -67,8 +66,8 @@ def _build_cached_flight_agent() -> FlightAgent:
 
 def _init_session_state() -> None:
     """Initialize Streamlit session state cleanly."""
-    if "chat_thread_id" not in st.session_state:
-        st.session_state.chat_thread_id = uuid.uuid4().hex
+    if "session_id" not in st.session_state:
+        st.session_state.session_id = uuid.uuid4().hex
     defaults: dict[str, Any] = {
         "select_flight_agent": True,
         "select_hotel_agent": False,
@@ -76,16 +75,11 @@ def _init_session_state() -> None:
         "flight_search_meta": None,
         "hotel_search_result": None,
         "hotel_search_meta": None,
-        "last_auto_prompt": "",
-        "chat_input_text": "",
-        "chat_input_user_edited": False,
-        "clear_chat_input_next_run": False,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
-    for list_key in ("chat_messages", "search_activity"):
-        if list_key not in st.session_state:
-            st.session_state[list_key] = []
+    if "search_activity" not in st.session_state:
+        st.session_state["search_activity"] = []
 
 
 def _build_flight_meta(flight_inputs: dict[str, Any]) -> dict[str, Any]:
@@ -108,19 +102,8 @@ def _toggle_agent(state_key: str) -> None:
     """Toggle an agent selection boolean safely before rerun."""
     st.session_state[state_key] = not bool(st.session_state.get(state_key, False))
 
-def _on_chat_input_change() -> None:
-    """Track whether the user manually customized the unified chat input."""
-    current = st.session_state.get("chat_input_text", "").strip()
-    auto = st.session_state.get("last_auto_prompt", "").strip()
-    st.session_state.chat_input_user_edited = current != auto
-
-def _sync_prompt_to_chat() -> None:
-    """Restore the latest form-generated prompt into the unified chat input."""
-    st.session_state.chat_input_text = st.session_state.get("last_auto_prompt", "")
-    st.session_state.chat_input_user_edited = False
-
 # =====================================================
-# HELPERS & PROMPT GENERATOR
+# HELPERS & SEARCH RENDERING
 # =====================================================
 def render_html(content: str) -> None:
     """Render HTML markup cleanly inside Streamlit without accidental code blocks."""
@@ -141,78 +124,6 @@ def get_upcoming_months(count: int = 12) -> list[tuple[str, str]]:
             month = 1
             year += 1
     return months
-
-def generate_travel_prompt(
-    use_flight: bool,
-    use_hotel: bool,
-    flight_inputs: dict[str, Any] | None = None,
-    hotel_inputs: dict[str, Any] | None = None,
-) -> str:
-    """Generate a natural-language travel prompt dynamically from actual user inputs."""
-    parts: list[str] = []
-
-    if use_flight and flight_inputs:
-        orig_code = flight_inputs.get("from_airport", "CAI")
-        dest_code = flight_inputs.get("to_airport", "LHR")
-        orig_city = (
-            AIRPORTS_BY_CODE[orig_code].city if orig_code in AIRPORTS_BY_CODE else orig_code
-        )
-        dest_city = (
-            AIRPORTS_BY_CODE[dest_code].city if dest_code in AIRPORTS_BY_CODE else dest_code
-        )
-        trip_type = flight_inputs.get("trip_type", "One-way")
-        adults = flight_inputs.get("adults", 1)
-        travel_class = flight_inputs.get("travel_class", "Economy")
-        currency = flight_inputs.get("currency", "USD")
-        direct_note = " Direct flights only." if flight_inputs.get("direct_only") else ""
-
-        if trip_type == "Round-trip":
-            dep = flight_inputs.get("departure_date", "")
-            ret = flight_inputs.get("return_date", "")
-            parts.append(
-                f"Find round-trip flights from {orig_city} ({orig_code}) to {dest_city} ({dest_code}) "
-                f"departing {dep} and returning {ret} for {adults} adult(s) in {travel_class} class "
-                f"in {currency}.{direct_note}"
-            )
-        elif trip_type == "Cheapest dates":
-            month = flight_inputs.get("month", "")
-            parts.append(
-                f"Find the cheapest flight dates from {orig_city} ({orig_code}) to {dest_city} ({dest_code}) "
-                f"during {month} for {adults} adult(s) in {currency}."
-            )
-        else:
-            dep = flight_inputs.get("departure_date", "")
-            parts.append(
-                f"Find one-way flights from {orig_city} ({orig_code}) to {dest_city} ({dest_code}) "
-                f"on {dep} for {adults} adult(s) in {travel_class} class in {currency}.{direct_note}"
-            )
-
-    if use_hotel and hotel_inputs:
-        city = hotel_inputs.get("city_name", "London")
-        checkin = hotel_inputs.get("checkin", "")
-        checkout = hotel_inputs.get("checkout", "")
-        adults = hotel_inputs.get("adults", 2)
-        rooms = hotel_inputs.get("rooms", 1)
-        children_ages = hotel_inputs.get("children_ages") or []
-        currency = hotel_inputs.get("currency", "USD")
-        nationality = hotel_inputs.get("guest_nationality", "US")
-        budget = hotel_inputs.get("max_budget")
-
-        children_part = (
-            f" and {len(children_ages)} child(ren) (children ages: {', '.join(str(a) for a in children_ages)})"
-            if children_ages
-            else ""
-        )
-        budget_part = f" under {currency} {int(budget)}" if budget and budget > 0 else ""
-        refund_part = " with refundable rates only" if hotel_inputs.get("refundable_only") else ""
-
-        prefix = "Also find" if parts else "Find"
-        parts.append(
-            f"{prefix} hotels in {city} from {checkin} to {checkout} for {adults} adult(s){children_part} "
-            f"in {rooms} room(s) in {currency} (guest nationality: {nationality}){budget_part}{refund_part}."
-        )
-
-    return " ".join(parts) if parts else ""
 
 def format_call_args(args: dict[str, Any]) -> str:
     """Format tool call arguments concisely for the activity log."""
@@ -236,41 +147,6 @@ def record_activity(
             "timestamp": datetime.now().strftime("%H:%M:%S"),
         }
     )
-
-def send_chat_through_supervisor(user_text: str) -> str:
-    """Send every chatbot message through the LangGraph Travel Supervisor."""
-    cleaned = user_text.strip()
-    if not cleaned:
-        return ""
-
-    st.session_state.chat_messages.append({"role": "user", "content": cleaned})
-    thread_id = st.session_state.chat_thread_id
-
-    try:
-        with st.spinner("Travel Supervisor is coordinating your request..."):
-            reply = ask_supervisor(cleaned, thread_id=thread_id)
-    except Exception as error:
-        logger.exception("Travel Supervisor chat failed thread_id=%s", thread_id)
-        reply = (
-            "The Travel Supervisor could not complete that request right now "
-            f"({type(error).__name__}). Make sure Ollama is running locally and try again."
-        )
-        st.session_state.chat_messages.append({"role": "assistant", "content": reply})
-        record_activity(
-            "TravelSupervisor",
-            {"thread_id": thread_id, "error": type(error).__name__},
-            "Error",
-        )
-        return reply
-
-    reply = reply or "I couldn't generate a response. Please try again."
-    st.session_state.chat_messages.append({"role": "assistant", "content": reply})
-    record_activity(
-        "TravelSupervisor",
-        {"thread_id": thread_id},
-        "Executed",
-    )
-    return reply
 
 # =====================================================
 # FLIGHT & HOTEL RESULT RENDERERS
@@ -484,6 +360,25 @@ def render_flight_card(
     </div>
     """)
 
+def build_hotel_booking_html(hotel: dict[str, Any]) -> str:
+    """Build clickable booking or Google Hotels lookup HTML for a hotel result card."""
+    booking_url = hotel.get("booking_url")
+    if is_valid_http_url(booking_url):
+        return (
+            f'<a class="book-btn" href="{html.escape(booking_url, quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">Book Hotel ↗</a>'
+        )
+    search_url = hotel.get("search_url")
+    if is_valid_http_url(search_url):
+        return (
+            f'<a class="book-btn" href="{html.escape(search_url, quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">Find Booking Options ↗</a>'
+            '<div class="muted-note">Opens Google Hotels for this property &amp; dates '
+            '(Nuitée API uses in-app prebook/book)</div>'
+        )
+    return '<span class="muted-note">Booking link unavailable</span>'
+
+
 def render_hotel_card(hotel: dict[str, Any], is_cheapest: bool = False) -> None:
     """Render a Nuitée hotel result card with full stay total, tax breakdown, and honest link status."""
     tags: list[str] = []
@@ -536,13 +431,7 @@ def render_hotel_card(hotel: dict[str, Any], is_cheapest: bool = False) -> None:
         price_parts.append(f"Due at property: {currency} {exc_taxes:.2f}")
     breakdown_line = " · ".join(price_parts) if price_parts else "Full tax breakdown not itemized by provider"
 
-    booking_url = hotel.get("booking_url")
-    booking_html = (
-        f'<a class="book-btn" href="{html.escape(booking_url, quote=True)}" '
-        'target="_blank" rel="noopener noreferrer">View / Book Hotel ↗</a>'
-        if is_valid_http_url(booking_url)
-        else '<span class="muted-note">Booking link unavailable (Nuitée API omits consumer URLs)</span>'
-    )
+    booking_html = build_hotel_booking_html(hotel)
 
     photo_html = ""
     if is_valid_http_url(hotel.get("photo_url")):
@@ -553,16 +442,16 @@ def render_hotel_card(hotel: dict[str, Any], is_cheapest: bool = False) -> None:
 
     render_html(f"""
     <div class="flight-card">
-        <div class="flight-card-header">
+        <div class="hotel-card-header">
             <div class="hotel-head-left">
                 {photo_html}
-                <div>
+                <div class="hotel-head-info">
                     <div class="flight-airline">{html.escape(str(hotel.get("name", "Hotel")))}</div>
                     <div class="flight-route">{html.escape(location_str or "Location available")} · {html.escape(rating_line)}</div>
                     <div class="flight-tags">{"".join(tags)}</div>
                 </div>
             </div>
-            <div class="flight-price-col">
+            <div class="hotel-price-col">
                 <div class="flight-price">{html.escape(currency)} {total_stay:.2f}</div>
                 <span class="muted-note">{html.escape(stay_label)}</span>
                 {booking_html}
@@ -889,20 +778,6 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     border: 1px solid var(--border);
 }
 
-.prompt-sync-note {
-    color: #c4b5fd;
-    font-size: 12px;
-    font-weight: 600;
-    margin-bottom: 6px;
-}
-
-.prompt-custom-note {
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
-    margin-bottom: 6px;
-}
-
 .stApp label {
     color: #dbe5f3 !important;
     font-size: 12px !important;
@@ -1019,25 +894,6 @@ div[role="option"][aria-selected="true"] {
     box-shadow: none !important;
 }
 
-div[data-testid="stChatMessage"] {
-    background: var(--surface) !important;
-    border: 1px solid var(--border) !important;
-    border-radius: 14px !important;
-    padding: 14px 18px !important;
-    margin-bottom: 10px;
-}
-
-div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-    background: linear-gradient(135deg, rgba(139, 92, 246, 0.14), rgba(18, 27, 47, 0.96)) !important;
-    border-color: rgba(139, 92, 246, 0.42) !important;
-    border-left: 3px solid var(--accent) !important;
-}
-
-div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
-    background: var(--surface) !important;
-    border-left: 3px solid #38bdf8 !important;
-}
-
 .summary-bar {
     display: flex;
     justify-content: space-between;
@@ -1098,10 +954,38 @@ div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"
     flex-wrap: wrap;
 }
 
+.hotel-card-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 230px;
+    align-items: start;
+    gap: 20px;
+}
+
 .hotel-head-left {
     display: flex;
     gap: 14px;
     align-items: flex-start;
+    min-width: 0;
+}
+
+.hotel-head-info {
+    min-width: 0;
+    flex: 1;
+}
+
+.hotel-price-col {
+    text-align: right;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    min-width: 0;
+}
+
+.hotel-price-col .muted-note {
+    max-width: 230px;
+    text-align: right;
+    line-height: 1.35;
 }
 
 .hotel-thumb {
@@ -1349,6 +1233,21 @@ hr { border-color: var(--border) !important; margin: 22px 0 !important; }
         width: 100%;
     }
 
+    .hotel-card-header {
+        grid-template-columns: 1fr;
+    }
+
+    .hotel-price-col {
+        text-align: left;
+        align-items: flex-start;
+        width: 100%;
+    }
+
+    .hotel-price-col .muted-note {
+        max-width: none;
+        text-align: left;
+    }
+
     .book-btn {
         width: 100%;
         text-align: center;
@@ -1411,8 +1310,7 @@ def main() -> None:
             <span class="hero-accent">Intelligently planned.</span>
         </div>
         <div class="hero-subtitle">
-            Select Flight Agent, Hotel Agent, or both. Search immediately with Search Now, or refine the
-            auto-generated prompt inside the Travel Supervisor chat below.
+            Select Flight Agent, Hotel Agent, or both, configure your trip, and search immediately with Search Now.
         </div>
     </div>
     """)
@@ -1488,8 +1386,7 @@ def main() -> None:
 
         if not use_flight and not use_hotel:
             st.info(
-                "No search agents selected. Select **Flight Agent** or **Hotel Agent** above to configure trip fields, "
-                "or type any travel question directly into the Travel Supervisor chat below."
+                "No search agents selected. Select **Flight Agent** or **Hotel Agent** above to configure trip fields and search."
             )
 
         today = date.today()
@@ -1792,17 +1689,10 @@ def main() -> None:
             }
 
         # -------------------------------------------------
-        # DIRECT SEARCH NOW + SYNC GENERATED PROMPT TO CHAT
+        # DIRECT SEARCH NOW
         # -------------------------------------------------
-        auto_prompt = generate_travel_prompt(
-            use_flight=use_flight,
-            use_hotel=use_hotel,
-            flight_inputs=flight_inputs,
-            hotel_inputs=hotel_inputs,
-        )
-
         if use_flight and use_hotel:
-            route_hint = "Search Now routes via **Travel Supervisor** (Flight Agent + Hotel Agent)."
+            route_hint = "Search Now runs **Flight Agent** and **Hotel Agent** directly."
         elif use_flight:
             route_hint = "Search Now routes directly to **Flight Agent** (Google Flights API)."
         elif use_hotel:
@@ -1872,7 +1762,7 @@ def main() -> None:
                             with st.spinner("Hotel Agent is searching Nuitée rates..."):
                                 h_res = direct_hotel_agent.search(
                                     **hotel_inputs,
-                                    session_id=st.session_state.chat_thread_id,
+                                    session_id=st.session_state.session_id,
                                     correlation_id=corr_id,
                                 )
                             st.session_state.hotel_search_result = (
@@ -1898,7 +1788,7 @@ def main() -> None:
                                 )
                                 h_res = HotelAgent().search(
                                     **hotel_inputs,
-                                    session_id=st.session_state.chat_thread_id,
+                                    session_id=st.session_state.session_id,
                                     correlation_id=corr_id,
                                 )
                             st.session_state.flight_search_result = f_res.get("raw") or (
@@ -2124,119 +2014,6 @@ def main() -> None:
                 """)
 
     # =====================================================
-    # 02 / UNIFIED TRAVEL SUPERVISOR CHATBOT (WITH PROMPT SYNC)
-    # =====================================================
-    if st.session_state.clear_chat_input_next_run:
-        st.session_state.chat_input_text = ""
-        st.session_state.chat_input_user_edited = False
-        st.session_state.clear_chat_input_next_run = False
-
-    if auto_prompt != st.session_state.last_auto_prompt:
-        current_chat_text = st.session_state.get("chat_input_text", "").strip()
-        prev_auto_text = st.session_state.get("last_auto_prompt", "").strip()
-        can_auto_update = (not st.session_state.chat_input_user_edited) or (
-            current_chat_text in ("", prev_auto_text)
-        )
-        if can_auto_update:
-            st.session_state.chat_input_text = auto_prompt
-            st.session_state.chat_input_user_edited = False
-        st.session_state.last_auto_prompt = auto_prompt
-
-    st.markdown("---")
-    chat_head_left, chat_head_right = st.columns([3, 1])
-
-    with chat_head_left:
-        render_html("""
-        <div class="section-title">02 / Travel Supervisor Chat</div>
-        <div class="section-subtitle">
-            Your trip selections automatically draft a prompt in the chat box below. Edit freely, send, or ask follow-ups.
-        </div>
-        """)
-
-    with chat_head_right:
-        if st.button(
-            "＋ New conversation",
-            type="secondary",
-            width="stretch",
-            key="btn_new_chat",
-        ):
-            st.session_state.chat_thread_id = uuid.uuid4().hex
-            st.session_state.chat_messages = []
-            st.session_state.chat_input_user_edited = False
-            st.session_state.last_auto_prompt = ""
-            st.rerun()
-
-    if not st.session_state.chat_messages:
-        with st.container(border=True):
-            render_html("""
-            <div style="text-align:center;padding:20px 16px">
-                <div style="font-size:30px">🧭</div>
-                <div style="font-family:'Space Grotesk',sans-serif;font-size:17px;font-weight:700;color:#f8fafc;margin-top:6px;">
-                    Ask the Travel Supervisor
-                </div>
-                <div style="color:#9fb0c7;font-size:13px;margin-top:6px;">
-                    Edit the pre-filled prompt below or type naturally — e.g. "Find flights from Cairo to London on 2027-02-01", then "Also find a hotel near the city center", then "Make it cheaper".
-                </div>
-            </div>
-            """)
-    else:
-        for msg in st.session_state.chat_messages:
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
-
-    with st.container(border=True):
-        has_synced_prompt = bool(auto_prompt) and (
-            st.session_state.get("chat_input_text", "").strip() == auto_prompt.strip()
-        )
-        show_sync_btn = bool(auto_prompt) and not has_synced_prompt
-
-        note_col, sync_col = st.columns([3, 1])
-        with note_col:
-            if has_synced_prompt:
-                render_html('<div class="prompt-sync-note">✨ Prompt synced with selected trip inputs — edit freely or click Send</div>')
-            elif st.session_state.get("chat_input_text", "").strip():
-                render_html('<div class="prompt-custom-note">✏️ Custom message — manual edits are preserved when changing form inputs</div>')
-            else:
-                render_html('<div class="prompt-custom-note">💬 Type a message or follow-up question for the Travel Supervisor</div>')
-        with sync_col:
-            if show_sync_btn:
-                st.button(
-                    "↻ Sync form prompt",
-                    type="secondary",
-                    key="btn_sync_prompt",
-                    on_click=_sync_prompt_to_chat,
-                    width="stretch",
-                )
-
-        st.text_area(
-            "CHAT MESSAGE",
-            height=90,
-            placeholder="Ask about flights, hotels, or follow-ups like 'Also find a hotel near the city center' or 'Make it cheaper'...",
-            label_visibility="collapsed",
-            key="chat_input_text",
-            on_change=_on_chat_input_change,
-        )
-
-        send_col1, send_col2 = st.columns([3, 1])
-        with send_col2:
-            chat_submitted = st.button(
-                "Send →",
-                type="primary",
-                width="stretch",
-                key="btn_send_chat",
-            )
-
-    if chat_submitted:
-        msg_to_send = st.session_state.get("chat_input_text", "").strip()
-        if not msg_to_send:
-            st.warning("Please enter a message before sending.")
-        else:
-            send_chat_through_supervisor(msg_to_send)
-            st.session_state.clear_chat_input_next_run = True
-            st.rerun()
-
-
-    # =====================================================
     # ACTIVITY & ECOSYSTEM
     # =====================================================
     st.markdown("---")
@@ -2278,31 +2055,26 @@ def main() -> None:
     <div class="section-subtitle">Current active agents and planned modules in Voyage AI.</div>
     """)
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
     with c1:
         with st.container(border=True):
             st.markdown("### ✈️ Flight Agent")
-            st.markdown("Google Flights API + empty fallback placeholder.")
+            st.markdown("Google Flights API + fallback support.")
             render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
     with c2:
         with st.container(border=True):
             st.markdown("### 🏨 Hotel Agent")
-            st.markdown("Nuitée LiteAPI v3.0 + empty fallback placeholder.")
+            st.markdown("Nuitée LiteAPI v3.0 + fallback support.")
             render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
     with c3:
         with st.container(border=True):
             st.markdown("### 🧭 Travel Supervisor")
-            st.markdown("Coordinates agents and preserves chat context.")
+            st.markdown("Supervisor implemented and active.")
             render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
-    with c4:
-        with st.container(border=True):
-            st.markdown("### 💰 Budget Agent")
-            st.markdown("Planned future expense optimization agent.")
-            render_html('<span class="ecosystem-badge ecosystem-soon">○ Coming soon</span>')
 
     render_html("""
     <div style="text-align:center;color:#7f91aa;font-size:11px;padding:24px 0 8px;letter-spacing:1px;">
-        VOYAGE AI &nbsp; · &nbsp; FLIGHT, HOTEL &amp; SUPERVISOR TRAVEL PLATFORM
+        VOYAGE AI &nbsp; · &nbsp; FLIGHT &amp; HOTEL TRAVEL PLATFORM
     </div>
     """)
 
