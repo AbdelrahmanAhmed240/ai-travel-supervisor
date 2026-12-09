@@ -152,3 +152,19 @@ def test_build_hotel_booking_html_handles_direct_search_and_missing_urls():
     unsafe_html = app.build_hotel_booking_html({"booking_url": "javascript:alert(1)", "search_url": None})
     assert "Booking link unavailable" in unsafe_html
     assert "href=" not in unsafe_html
+
+
+def test_app_process_supervisor_message_and_no_bottom_chatbox():
+    with patch.object(app, "ask_supervisor", return_value="Flight reply") as mock_ask:
+        reply = app.process_supervisor_message("  Find flights to London  ", thread_id="t1")
+        empty_reply = app.process_supervisor_message("   ", thread_id="t1")
+
+    assert reply == "Flight reply"
+    assert empty_reply == ""
+    mock_ask.assert_called_once_with("Find flights to London", thread_id="t1")
+
+    with open("app.py", encoding="utf-8") as fh:
+        source = fh.read()
+    assert "btn_send_chat" not in source
+    assert "st.chat_message" not in source
+    assert "02 / Travel Supervisor Chat" not in source

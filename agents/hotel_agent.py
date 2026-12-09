@@ -1,5 +1,117 @@
+import json
+from langchain.agents import create_agent
+from langchain.tools import tool
+from config import get_llm
 from tools.hotel_tools import parse_hotel_rates_response, search_hotel_rates
 
+_LLM_HOTEL_FIELDS = (
+    "name",
+    "city_name",
+    "rating",
+    "stars",
+    "total_stay_price",
+    "currency",
+    "room_name",
+    "board_name",
+    "refundable",
+    "booking_url",
+    "search_url",
+)
+
+@tool
+def hotel_rates_search(
+    checkin: str,
+    checkout: str,
+    city_name: str,
+    country_code: str,
+    adults: int = 2,
+    rooms: int = 1,
+    currency: str = "USD",
+    guest_nationality: str = "US",
+    refundable_only: bool = False,
+):
+    """Search real hotels and their available rates."""
+    try:
+        raw = search_hotel_rates(
+            checkin=checkin,
+            checkout=checkout,
+            city_name=city_name,
+            country_code=country_code,
+            adults=adults,
+            rooms=rooms,
+            currency=currency,
+            guest_nationality=guest_nationality,
+            refundable_only=refundable_only,
+        )
+        result = parse_hotel_rates_response(
+            raw,
+            default_currency=currency,
+            checkin=checkin,
+            checkout=checkout,
+            refundable_only=refundable_only,
+        )
+        if result.get("error"):
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+        compact = {
+            "provider": result.get("provider", "nuitee"),
+            "total_results": result.get("total_results", 0),
+            "nights": result.get("nights"),
+            "price_comparison_scope": result.get("price_comparison_scope"),
+            "hotels": [
+                {
+                    k: (h.get("best_price") if k == "total_stay_price" else h.get(k))
+                    for k in _LLM_HOTEL_FIELDS
+                    if (h.get("best_price") if k == "total_stay_price" else h.get(k)) is not None
+                }
+                for h in (result.get("hotels") or [])[:5]
+            ],
+        }
+        return json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
+    except ValueError as err:
+        return f"MISSING_INFORMATION: {err}"
+    except Exception as err:
+        return f"HOTEL_SEARCH_ERROR: {type(err).__name__}: {err}"
+
+hotel_tools = [hotel_rates_search]
+
+HOTEL_AGENT_PROMPT = """
+You are a Hotel Search Specialist.
+
+Your job is ONLY to search for hotels.
+
+Rules:
+1. Use hotel_rates_search whenever the user requests hotels.
+2. Ask for missing information before searching:
+   - Check-in and check-out dates
+   - City and country
+3. Only set `refundable_only=True` when the user explicitly requests refundable hotels; keep it `False` otherwise.
+4. Show only results returned by the tool.
+5. Never invent hotel names, prices, availability, ratings, or booking links.
+6. `total_stay_price` is already the full price for all nights combined — report it as the total stay price with currency and never multiply it by `nights`.
+7. If no hotels are found or the tool returns an error, explain that honestly.
+8. Keep replies concise (at most 3 bullet points) and never claim that a hotel can be booked here or ask to book.
+"""
+
+_default_hotel_agent = None
+
+def get_hotel_agent(model=None):
+    global _default_hotel_agent
+    if model is None and _default_hotel_agent is not None:
+        return _default_hotel_agent
+    agent = create_agent(
+        model=model or get_llm(),
+        tools=hotel_tools,
+        system_prompt=HOTEL_AGENT_PROMPT,
+        name="hotel_agent",
+    )
+    if model is None:
+        _default_hotel_agent = agent
+    return agent
+
+def __getattr__(name):
+    if name == "hotel_agent":
+        return get_hotel_agent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 class HotelAgent:
     """Direct hotel search wrapper used by Streamlit Search Now."""

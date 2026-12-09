@@ -1,11 +1,206 @@
+import json
+from langchain.agents import create_agent
+from langchain.tools import tool
+from config import get_llm
 from tools.flight_tools import (
     normalize_cheapest_dates_results,
     normalize_currency,
     rank_flight_results,
     search_cheapest_dates,
     search_oneway_flights,
+    search_oneway_multi_airport,
     search_roundtrip_flights,
+    search_roundtrip_multi_airport,
 )
+
+_LLM_FLIGHT_FIELDS = (
+    "airline",
+    "departure_flight_airline",
+    "return_flight_airline",
+    "from_airport",
+    "to_airport",
+    "price",
+    "total_price",
+    "price_as_number",
+    "total_price_as_number",
+    "currency",
+    "duration",
+    "total_duration_seconds",
+    "stops",
+    "total_stops",
+    "departure_description",
+    "arrival_description",
+    "departure_flight_departure_description",
+    "departure_flight_arrival_description",
+    "buy_link",
+)
+
+def _compact_flight(item):
+    if not isinstance(item, dict):
+        return item
+    return {k: item[k] for k in _LLM_FLIGHT_FIELDS if item.get(k) is not None}
+
+def format_result(result):
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+
+def _run_flight_tool(fn, *args, is_calendar=False, **kwargs):
+    try:
+        res = fn(*args, **kwargs)
+        if is_calendar:
+            return format_result(normalize_cheapest_dates_results(res))
+        ranked = rank_flight_results(res, limit=3)
+        if isinstance(ranked, dict) and not ranked.get("error"):
+            ranked = {
+                **ranked,
+                "cheapest_flight": _compact_flight(ranked.get("cheapest_flight")),
+                "shortest_flight": _compact_flight(ranked.get("shortest_flight")),
+                "top_options": [_compact_flight(f) for f in (ranked.get("top_options") or [])],
+            }
+        return format_result(ranked)
+    except ValueError as err:
+        return f"MISSING_INFORMATION: {err}"
+    except Exception as err:
+        return f"FLIGHT_SEARCH_ERROR: {type(err).__name__}: {err}"
+
+@tool
+def one_way_flight_search(
+    departure_date: str,
+    from_airport: str,
+    to_airport: str,
+    currency: str = "USD",
+    max_stops: int | None = None,
+    max_price: int | None = None,
+):
+    """Search one-way flights for a specific date. Omit max_stops and max_price unless the user asks for them."""
+    return _run_flight_tool(
+        search_oneway_flights,
+        departure_date=departure_date,
+        from_airport=from_airport,
+        to_airport=to_airport,
+        currency=currency,
+        max_stops=max_stops,
+        max_price=None if (max_price is not None and max_price <= 0) else max_price,
+    )
+
+@tool
+def round_trip_flight_search(
+    departure_date: str,
+    return_date: str,
+    from_airport: str,
+    to_airport: str,
+    currency: str = "USD",
+    max_stops: int | None = None,
+    max_price: int | None = None,
+):
+    """Search round-trip flights. Omit max_stops and max_price unless the user asks for them."""
+    return _run_flight_tool(
+        search_roundtrip_flights,
+        departure_date=departure_date,
+        return_date=return_date,
+        from_airport=from_airport,
+        to_airport=to_airport,
+        currency=currency,
+        max_stops=max_stops,
+        max_price=None if (max_price is not None and max_price <= 0) else max_price,
+    )
+
+@tool
+def cheapest_flight_dates(
+    from_airport: str,
+    to_airport: str,
+    month: str,
+    currency: str = "USD",
+    adults: int = 1,
+):
+    """Find the cheapest flight dates in a specific month (YYYY-MM)."""
+    return _run_flight_tool(
+        search_cheapest_dates,
+        is_calendar=True,
+        from_airport=from_airport,
+        to_airport=to_airport,
+        month=month,
+        currency=currency,
+        adults=adults,
+    )
+
+@tool
+def one_way_multi_airport_search(
+    departure_date: str,
+    from_airport: list[str],
+    to_airport: list[str],
+    currency: str = "USD",
+):
+    """Search one-way flights across multiple airports."""
+    return _run_flight_tool(
+        search_oneway_multi_airport,
+        departure_date=departure_date,
+        from_airport=from_airport,
+        to_airport=to_airport,
+        currency=currency,
+    )
+
+@tool
+def round_trip_multi_airport_search(
+    departure_date: str,
+    return_date: str,
+    from_airport: list[str],
+    to_airport: list[str],
+    currency: str = "USD",
+):
+    """Search round-trip flights across multiple airports."""
+    return _run_flight_tool(
+        search_roundtrip_multi_airport,
+        departure_date=departure_date,
+        return_date=return_date,
+        from_airport=from_airport,
+        to_airport=to_airport,
+        currency=currency,
+    )
+
+flight_tools = [
+    one_way_flight_search,
+    round_trip_flight_search,
+    cheapest_flight_dates,
+    one_way_multi_airport_search,
+    round_trip_multi_airport_search,
+]
+
+FLIGHT_AGENT_PROMPT = """
+You are a Flight Search Specialist.
+
+Your job is to help users find flights.
+
+Rules:
+1. Handle flight requests only.
+2. Ask for missing information before searching.
+3. Always pass 3-letter uppercase IATA codes (e.g., `CAI`, `LHR`); use `one_way_flight_search` or `round_trip_flight_search` for single routes.
+4. NEVER pass `max_stops` or `max_price` (leave them unset/null) unless the user explicitly asks for direct/nonstop flights, fewer stops, or a budget limit.
+5. Use real tool results. Never invent prices, airlines, or availability.
+6. Keep replies concise (at most 3 bullet points) highlighting the best options with price and currency.
+7. Provide booking links only when returned by the tools.
+8. Never claim that a flight has been booked.
+"""
+
+_default_flight_agent = None
+
+def get_flight_agent(model=None):
+    global _default_flight_agent
+    if model is None and _default_flight_agent is not None:
+        return _default_flight_agent
+    agent = create_agent(
+        model=model or get_llm(),
+        tools=flight_tools,
+        system_prompt=FLIGHT_AGENT_PROMPT,
+        name="flight_agent",
+    )
+    if model is None:
+        _default_flight_agent = agent
+    return agent
+
+def __getattr__(name):
+    if name == "flight_agent":
+        return get_flight_agent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 class FlightAgent:
     """Direct search wrapper used by Streamlit Search Now."""
