@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import lru_cache
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,8 @@ def get_location(airport):
     }
 
 
-def get_hotel_destinations():
+@lru_cache(maxsize=1)
+def _cached_hotel_destinations():
     destinations = {}
     for airport in AIRPORTS:
         country_code = COUNTRY_TO_ISO.get(airport.country)
@@ -132,7 +134,11 @@ def get_hotel_destinations():
                 **get_location(airport),
                 "label": f"{airport.city}, {airport.country} ({country_code})",
             }
-    return list(destinations.values())
+    return tuple(destinations.values())
+
+
+def get_hotel_destinations():
+    return list(_cached_hotel_destinations())
 
 
 def find_location_by_text(text):

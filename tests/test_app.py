@@ -168,3 +168,16 @@ def test_app_process_supervisor_message_and_no_bottom_chatbox():
     assert "btn_send_chat" not in source
     assert "st.chat_message" not in source
     assert "02 / Travel Supervisor Chat" not in source
+
+
+def test_startup_import_skips_langchain():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import app; "
+        "assert 'langchain' not in sys.modules; "
+        "assert 'langgraph' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

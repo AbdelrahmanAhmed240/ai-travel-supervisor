@@ -1,0 +1,977 @@
+"""Reusable UI helpers and Streamlit result renderers for Voyage AI."""
+from __future__ import annotations
+
+import html
+from datetime import date, timedelta
+from typing import Any
+
+import streamlit as st
+
+from tools.flight_tools import (
+    extract_booking_url,
+    extract_currency_from_flight,
+    is_valid_http_url,
+    normalize_cheapest_dates_results,
+    rank_flight_results,
+)
+from ui.styles import render_html
+from utils.airports import (
+    AIRPORT_CODES,
+    AIRPORTS_BY_CODE,
+    format_airport_option,
+    get_hotel_destinations,
+)
+
+SUPPORTED_CURRENCIES: tuple[str, ...] = ("USD", "EUR", "EGP", "GBP", "SAR", "AED")
+TRIP_TYPES: tuple[str, ...] = ("One-way", "Round-trip", "Cheapest dates")
+TRAVEL_CLASSES: tuple[str, ...] = ("Economy", "Premium Economy", "Business", "First")
+GUEST_NATIONALITIES: tuple[str, ...] = ("US", "EG", "GB", "SA", "AE", "FR", "DE", "CA", "TR", "IN")
+
+
+def get_upcoming_months(count: int = 12) -> list[tuple[str, str]]:
+    """Return `(YYYY-MM, 'Month YYYY (YYYY-MM)')` options starting from current month."""
+    today = date.today()
+    months: list[tuple[str, str]] = []
+    year, month = today.year, today.month
+    for _ in range(count):
+        first_day = date(year, month, 1)
+        ym = first_day.strftime("%Y-%m")
+        months.append((ym, f"{first_day.strftime('%B %Y')} ({ym})"))
+        month += 1
+        if month > 12:
+            month = 1
+            year += 1
+    return months
+
+
+def format_call_args(args: dict[str, Any]) -> str:
+    """Format tool call arguments concisely for the activity log."""
+    if not args:
+        return "No arguments"
+    return ", ".join(f"{key}={value}" for key, value in args.items())
+
+
+def format_duration_seconds(seconds: Any) -> str:
+    """Format duration in seconds into a readable 'Xh Ym' string."""
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or seconds <= 0:
+        return "N/A"
+    total_minutes = int(round(seconds / 60))
+    hours, minutes = divmod(total_minutes, 60)
+    if hours and minutes:
+        return f"{hours} hr {minutes} min"
+    if hours:
+        return f"{hours} hr"
+    return f"{minutes} min"
+
+
+def format_stops(stops: Any) -> str:
+    """Format stop count into a readable label."""
+    if not isinstance(stops, (int, float)) or isinstance(stops, bool):
+        return "Stops N/A"
+    count = int(stops)
+    if count == 0:
+        return "Direct"
+    if count == 1:
+        return "1 stop"
+    return f"{count} stops"
+
+
+def extract_flight_summary(
+    flight: dict[str, Any],
+    is_roundtrip: bool,
+    default_currency: str = "",
+) -> dict[str, Any]:
+    """Normalize one-way and round-trip API flight records for UI rendering."""
+    currency = extract_currency_from_flight(flight, default_currency=default_currency)
+    num = flight.get("total_price_as_number") if is_roundtrip else flight.get("price_as_number")
+    raw_price = flight.get("total_price") if is_roundtrip else flight.get("price")
+    if currency and num is not None:
+        price_display = f"{currency} {num}"
+    elif raw_price and currency:
+        price_display = f"{currency} ({raw_price})"
+    elif raw_price:
+        price_display = str(raw_price)
+    elif num is not None:
+        price_display = str(num)
+    else:
+        price_display = "N/A"
+
+    if is_roundtrip:
+        outbound_airline = flight.get("departure_flight_airline") or "Unknown airline"
+        return_airline = flight.get("return_flight_airline") or outbound_airline
+        airline_display = (
+            outbound_airline
+            if return_airline == outbound_airline
+            else f"{outbound_airline} / {return_airline}"
+        )
+        duration_display = format_duration_seconds(flight.get("total_duration_seconds"))
+        stops_value = flight.get("total_stops")
+    else:
+        outbound_airline = flight.get("airline") or "Unknown airline"
+        return_airline = None
+        airline_display = outbound_airline
+        duration_display = flight.get("duration") or format_duration_seconds(
+            flight.get("duration_seconds")
+        )
+        stops_value = flight.get("stops")
+
+    return {
+        "airline": str(airline_display),
+        "outbound_airline": str(outbound_airline),
+        "return_airline": str(return_airline) if return_airline else None,
+        "from_airport": str(flight.get("from_airport") or "N/A"),
+        "to_airport": str(flight.get("to_airport") or "N/A"),
+        "price": str(price_display),
+        "currency": currency,
+        "duration": str(duration_display),
+        "stops_label": format_stops(stops_value),
+        "is_direct": stops_value == 0,
+        "outbound_depart": str(
+            flight.get("departure_flight_departure_description")
+            or flight.get("departure_description")
+            or "N/A"
+        ),
+        "outbound_arrive": str(
+            flight.get("departure_flight_arrival_description")
+            or flight.get("arrival_description")
+            or "N/A"
+        ),
+        "outbound_duration": str(
+            flight.get("departure_flight_duration")
+            or flight.get("duration")
+            or "N/A"
+        ),
+        "outbound_stops": format_stops(
+            flight.get("departure_flight_stops")
+            if is_roundtrip
+            else flight.get("stops")
+        ),
+        "return_depart": str(flight.get("return_flight_departure_description") or ""),
+        "return_arrive": str(flight.get("return_flight_arrival_description") or ""),
+        "return_duration": str(flight.get("return_flight_duration") or ""),
+        "return_stops": (
+            format_stops(flight.get("return_flight_stops"))
+            if is_roundtrip and flight.get("return_flight_stops") is not None
+            else ""
+        ),
+        "buy_link": extract_booking_url(flight) or "",
+    }
+
+
+def render_highlight_card(
+    title: str,
+    badge_class: str,
+    flight: dict[str, Any],
+    is_roundtrip: bool,
+    default_currency: str = "",
+) -> None:
+    """Render a Cheapest or Shortest flight highlight card."""
+    info = extract_flight_summary(flight, is_roundtrip, default_currency=default_currency)
+    link_html = (
+        f'<a class="book-link-inline" href="{html.escape(info["buy_link"], quote=True)}" '
+        f'target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
+        if is_valid_http_url(info["buy_link"])
+        else '<span class="muted-note">Booking link unavailable</span>'
+    )
+
+    render_html(f"""
+    <div class="highlight-card">
+        <div class="highlight-top">
+            <span class="highlight-badge {badge_class}">{html.escape(title)}</span>
+            <span class="highlight-price">{html.escape(info["price"])}</span>
+        </div>
+        <div class="highlight-airline">{html.escape(info["airline"])}</div>
+        <div class="highlight-meta">
+            {html.escape(info["from_airport"])} → {html.escape(info["to_airport"])}
+            &nbsp;·&nbsp; {html.escape(info["duration"])}
+            &nbsp;·&nbsp; {html.escape(info["stops_label"])}
+        </div>
+        <div class="highlight-footer">{link_html}</div>
+    </div>
+    """)
+
+
+def render_flight_card(
+    flight: dict[str, Any],
+    is_roundtrip: bool,
+    is_cheapest: bool = False,
+    is_shortest: bool = False,
+    default_currency: str = "",
+) -> None:
+    """Render a detailed flight option card with verified details and booking link."""
+    info = extract_flight_summary(flight, is_roundtrip, default_currency=default_currency)
+
+    tags: list[str] = []
+    if is_cheapest:
+        tags.append('<span class="flight-tag tag-cheapest">Cheapest</span>')
+    if is_shortest:
+        tags.append('<span class="flight-tag tag-shortest">Shortest</span>')
+    if info["is_direct"]:
+        tags.append('<span class="flight-tag tag-direct">Direct</span>')
+    else:
+        tags.append(f'<span class="flight-tag tag-stops">{html.escape(info["stops_label"])}</span>')
+
+    return_leg_html = ""
+    if is_roundtrip and (info["return_depart"] or info["return_arrive"]):
+        ret_airline = info["return_airline"] or info["outbound_airline"]
+        ret_meta = " · ".join(p for p in (info["return_duration"], info["return_stops"]) if p)
+        return_leg_html = f"""
+        <div class="leg-row">
+            <div class="leg-label">RETURN · {html.escape(ret_airline)}</div>
+            <div class="leg-details">
+                <span><strong>Depart:</strong> {html.escape(info["return_depart"] or "N/A")}</span>
+                <span><strong>Arrive:</strong> {html.escape(info["return_arrive"] or "N/A")}</span>
+                <span><strong>Duration:</strong> {html.escape(ret_meta or "N/A")}</span>
+            </div>
+        </div>
+        """
+
+    out_meta = " · ".join(p for p in (info["outbound_duration"], info["outbound_stops"]) if p)
+    action_html = (
+        f'<a class="book-btn" href="{html.escape(info["buy_link"], quote=True)}" '
+        f'target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
+        if is_valid_http_url(info["buy_link"])
+        else '<span class="muted-note">Booking link unavailable</span>'
+    )
+
+    render_html(f"""
+    <div class="flight-card">
+        <div class="flight-card-header">
+            <div>
+                <div class="flight-airline">{html.escape(info["airline"])}</div>
+                <div class="flight-route">
+                    {html.escape(info["from_airport"])} → {html.escape(info["to_airport"])}
+                    &nbsp;·&nbsp; Total duration: {html.escape(info["duration"])}
+                </div>
+                <div class="flight-tags">{"".join(tags)}</div>
+            </div>
+            <div class="flight-price-col">
+                <div class="flight-price">{html.escape(info["price"])}</div>
+                {action_html}
+            </div>
+        </div>
+        <div class="legs-container">
+            <div class="leg-row">
+                <div class="leg-label">OUTBOUND · {html.escape(info["outbound_airline"])}</div>
+                <div class="leg-details">
+                    <span><strong>Depart:</strong> {html.escape(info["outbound_depart"])}</span>
+                    <span><strong>Arrive:</strong> {html.escape(info["outbound_arrive"])}</span>
+                    <span><strong>Duration:</strong> {html.escape(out_meta or "N/A")}</span>
+                </div>
+            </div>
+            {return_leg_html}
+        </div>
+    </div>
+    """)
+
+
+def build_hotel_booking_html(hotel: dict[str, Any]) -> str:
+    """Build clickable booking or Google Hotels lookup HTML for a hotel result card."""
+    booking_url = hotel.get("booking_url")
+    if is_valid_http_url(booking_url):
+        return (
+            f'<a class="book-btn" href="{html.escape(booking_url, quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">Book Hotel ↗</a>'
+        )
+    search_url = hotel.get("search_url")
+    if is_valid_http_url(search_url):
+        return (
+            f'<a class="book-btn" href="{html.escape(search_url, quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">Find Booking Options ↗</a>'
+            '<div class="muted-note">Opens Google Hotels for this property &amp; dates '
+            '(Nuitée API uses in-app prebook/book)</div>'
+        )
+    return '<span class="muted-note">Booking link unavailable</span>'
+
+
+def render_hotel_card(hotel: dict[str, Any], is_cheapest: bool = False) -> None:
+    """Render a Nuitée hotel result card with full stay total, tax breakdown, and honest link status."""
+    tags: list[str] = []
+    if is_cheapest:
+        tags.append('<span class="flight-tag tag-cheapest">Lowest Returned Offer</span>')
+    if hotel.get("refundable"):
+        tags.append('<span class="flight-tag tag-shortest">Refundable</span>')
+    else:
+        tags.append('<span class="flight-tag tag-stops">Non-refundable</span>')
+    if hotel.get("stars"):
+        tags.append(f'<span class="flight-tag tag-direct">{int(hotel["stars"])}★</span>')
+
+    offers_count = hotel.get("offers_compared_count") or len(hotel.get("offers") or []) or 1
+    tags.append(f'<span class="flight-tag tag-stops">{offers_count} Nuitée offer(s) compared</span>')
+
+    rating = hotel.get("rating")
+    reviews = hotel.get("review_count")
+    rating_line = f"Rating: {rating}/10" if rating is not None else "Unrated"
+    if reviews:
+        rating_line += f" ({reviews} reviews)"
+
+    address = hotel.get("address") or ""
+    city = hotel.get("city_name") or ""
+    location_str = ", ".join(p for p in (address, city) if p)
+
+    cancel_note = (
+        f" · Free cancellation until {hotel['free_cancellation_until']}"
+        if hotel.get("free_cancellation_until")
+        else ""
+    )
+
+    currency = str(hotel.get("currency", "USD"))
+    total_stay = hotel.get("total_price", hotel.get("best_price", 0))
+    nights = hotel.get("nights")
+    stay_label = f"Total for {nights} night(s)" if nights else "Total stay price"
+
+    base_price = hotel.get("base_price")
+    inc_taxes = hotel.get("included_taxes_amount")
+    exc_taxes = hotel.get("excluded_taxes_amount")
+    quoted_total = hotel.get("quoted_total")
+    display_base = base_price if base_price is not None else (quoted_total if exc_taxes else None)
+    price_parts: list[str] = []
+    if display_base is not None:
+        price_parts.append(f"Base: {currency} {display_base:.2f}")
+    if inc_taxes is not None:
+        price_parts.append(f"Included taxes/fees: {currency} {inc_taxes:.2f}")
+    elif hotel.get("taxes_included") is True:
+        price_parts.append("Taxes/fees included")
+    if exc_taxes:
+        price_parts.append(f"Due at property: {currency} {exc_taxes:.2f}")
+    breakdown_line = " · ".join(price_parts) if price_parts else "Full tax breakdown not itemized by provider"
+
+    booking_html = build_hotel_booking_html(hotel)
+
+    photo_html = ""
+    if is_valid_http_url(hotel.get("photo_url")):
+        photo_html = (
+            f'<img src="{html.escape(hotel["photo_url"], quote=True)}" '
+            'alt="Hotel photo" class="hotel-thumb" />'
+        )
+
+    render_html(f"""
+    <div class="flight-card">
+        <div class="hotel-card-header">
+            <div class="hotel-head-left">
+                {photo_html}
+                <div class="hotel-head-info">
+                    <div class="flight-airline">{html.escape(str(hotel.get("name", "Hotel")))}</div>
+                    <div class="flight-route">{html.escape(location_str or "Location available")} · {html.escape(rating_line)}</div>
+                    <div class="flight-tags">{"".join(tags)}</div>
+                </div>
+            </div>
+            <div class="hotel-price-col">
+                <div class="flight-price">{html.escape(currency)} {total_stay:.2f}</div>
+                <span class="muted-note">{html.escape(stay_label)}</span>
+                {booking_html}
+            </div>
+        </div>
+        <div class="legs-container">
+            <div class="leg-row">
+                <div class="leg-label">ROOM, BOARD & PRICE BREAKDOWN</div>
+                <div class="leg-details">
+                    <span><strong>Room:</strong> {html.escape(str(hotel.get("room_name", "Room")))}</span>
+                    <span><strong>Meal:</strong> {html.escape(str(hotel.get("board_name", "Room Only")))}</span>
+                    <span><strong>Policy:</strong> {html.escape(str(hotel.get("refundable_tag", "N/A")))}{html.escape(cancel_note)}</span>
+                    <span><strong>Taxes:</strong> {html.escape(breakdown_line)}</span>
+                </div>
+            </div>
+        </div>
+    </div>
+    """)
+
+
+def render_header_and_hero(flight_ready: bool, hotel_ready: bool) -> None:
+    """Render the top Voyage AI header, status pills, and hero section."""
+    header_left, header_right = st.columns([2, 2])
+
+    with header_left:
+        render_html("""
+        <div class="brand">
+            <div class="brand-logo">✈</div>
+            <div>VOYAGE <span class="brand-accent">AI</span></div>
+        </div>
+        """)
+
+    with header_right:
+        flight_badge = (
+            '<span class="status-pill status-online"><span class="status-dot"></span>FLIGHT API READY</span>'
+            if flight_ready
+            else '<span class="status-pill status-warn"><span class="status-dot status-dot-warn"></span>FLIGHT KEY MISSING</span>'
+        )
+        hotel_badge = (
+            '<span class="status-pill status-online"><span class="status-dot"></span>HOTEL API READY</span>'
+            if hotel_ready
+            else '<span class="status-pill status-warn"><span class="status-dot status-dot-warn"></span>HOTEL KEY MISSING</span>'
+        )
+        render_html(f'<div class="status-wrap">{flight_badge}{hotel_badge}</div>')
+
+    render_html("""
+    <div class="hero">
+        <div class="eyebrow">MULTI-AGENT TRAVEL INTELLIGENCE</div>
+        <div class="hero-title">
+            Your journey.<br>
+            <span class="hero-accent">Intelligently planned.</span>
+        </div>
+        <div class="hero-subtitle">
+            Select Flight Agent, Hotel Agent, or both, configure your trip, and search immediately with Search Now.
+        </div>
+    </div>
+    """)
+
+
+def render_flight_results(raw_result: Any, meta: dict[str, Any]) -> None:
+    """Render the live Google Flights search results section."""
+    st.markdown("---")
+    result_trip_type = meta["trip_type"]
+
+    render_html("""
+    <div class="section-title">Flight results</div>
+    <div class="section-subtitle">Live quotes returned from Google Flights API.</div>
+    """)
+
+    if isinstance(raw_result, dict) and raw_result.get("error"):
+        if raw_result.get("status_code") == 429 or raw_result.get("error_code") == "RATE_LIMITED":
+            st.warning(str(raw_result["error"]))
+        else:
+            st.error(str(raw_result["error"]))
+        if raw_result.get("fallback_note"):
+            st.caption(str(raw_result["fallback_note"]))
+        return
+
+    if result_trip_type == "Cheapest dates":
+        normalized = normalize_cheapest_dates_results(raw_result, default_currency=meta["currency"])
+        if normalized.get("error"):
+            st.error(str(normalized["error"]))
+            return
+        if not normalized.get("dates"):
+            st.info("No cheapest-date prices were returned for this route and month.")
+            return
+
+        dates_list = normalized["dates"]
+        cheapest_entry = normalized.get("cheapest")
+        res_currency = normalized["currency"]
+        has_return_dates = any(item.get("return_date") for item in dates_list)
+
+        render_html(f"""
+        <div class="summary-bar">
+            <div>
+                <div class="summary-route">{html.escape(meta["origin"])} → {html.escape(meta["destination"])}</div>
+                <div class="summary-sub">Cheapest dates · {html.escape(meta["schedule"])} · Currency: {html.escape(str(res_currency))}</div>
+            </div>
+            <div class="summary-stats">
+                <span class="stat-chip">Dates with prices: {len(dates_list)}</span>
+            </div>
+        </div>
+        """)
+
+        if isinstance(cheapest_entry, dict):
+            dep_d = cheapest_entry.get("departure_date") or "N/A"
+            ret_d = cheapest_entry.get("return_date")
+            date_line = f"{dep_d} → {ret_d}" if ret_d else str(dep_d)
+            cheapest_url = cheapest_entry.get("buy_link")
+            cheapest_link_html = (
+                f'<a class="book-link-inline" href="{html.escape(cheapest_url, quote=True)}" target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
+                if is_valid_http_url(cheapest_url)
+                else '<span class="muted-note">Booking link unavailable (calendar fares are estimates — run One-way or Round-trip for live booking links)</span>'
+            )
+            render_html(f"""
+            <div class="highlight-card">
+                <div class="highlight-top">
+                    <span class="highlight-badge badge-cheapest">Cheapest Date</span>
+                    <span class="highlight-price">{html.escape(str(res_currency))} {html.escape(str(cheapest_entry.get("price", "N/A")))}</span>
+                </div>
+                <div class="highlight-airline">Best departure: {html.escape(date_line)}</div>
+                <div class="highlight-footer">{cheapest_link_html}</div>
+            </div>
+            """)
+
+        return_header = "<th>Return Date</th>" if has_return_dates else ""
+        rows_html: list[str] = []
+        for entry in dates_list:
+            dep_val = html.escape(str(entry.get("departure_date") or "N/A"))
+            ret_cell = f"<td>{html.escape(str(entry.get('return_date') or '—'))}</td>" if has_return_dates else ""
+            price_val = html.escape(f"{res_currency} {entry.get('price')}")
+            entry_url = entry.get("buy_link")
+            booking_cell = (
+                f'<a class="book-link-inline" href="{html.escape(entry_url, quote=True)}" target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
+                if is_valid_http_url(entry_url)
+                else '<span class="muted-note">Booking link unavailable</span>'
+            )
+            rows_html.append(f"<tr><td>{dep_val}</td>{ret_cell}<td><strong>{price_val}</strong></td><td>{booking_cell}</td></tr>")
+
+        render_html(
+            '<div class="dates-table-wrap"><table class="dates-table">'
+            f"<thead><tr><th>Departure Date</th>{return_header}<th>Estimated Price ({html.escape(str(res_currency))})</th><th>Booking</th></tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody></table></div>"
+        )
+        return
+
+    is_roundtrip = result_trip_type == "Round-trip"
+    ranked = rank_flight_results(
+        raw_result,
+        limit=None,
+        direct_only=bool(meta.get("direct_only")),
+    )
+    if ranked.get("error"):
+        st.info(f"No flight options matched: {ranked['error']}")
+        return
+
+    options = ranked.get("top_options", [])
+    cheapest_flight = ranked.get("cheapest_flight")
+    shortest_flight = ranked.get("shortest_flight")
+    direct_count = ranked.get("direct_flights_count", 0)
+
+    render_html(f"""
+    <div class="summary-bar">
+        <div>
+            <div class="summary-route">{html.escape(meta["origin"])} → {html.escape(meta["destination"])}</div>
+            <div class="summary-sub">{html.escape(result_trip_type)} · {html.escape(meta["schedule"])} · Currency: {html.escape(meta["currency"])}</div>
+        </div>
+        <div class="summary-stats">
+            <span class="stat-chip">{len(options)} unique options</span>
+            <span class="stat-chip">{direct_count} direct</span>
+        </div>
+    </div>
+    """)
+
+    if cheapest_flight or shortest_flight:
+        hl_left, hl_right = st.columns(2)
+        with hl_left:
+            if cheapest_flight:
+                render_highlight_card(
+                    "Cheapest Option",
+                    "badge-cheapest",
+                    cheapest_flight,
+                    is_roundtrip,
+                    default_currency=meta["currency"],
+                )
+        with hl_right:
+            if shortest_flight:
+                render_highlight_card(
+                    "Shortest Option",
+                    "badge-shortest",
+                    shortest_flight,
+                    is_roundtrip,
+                    default_currency=meta["currency"],
+                )
+
+    cheapest_link = (cheapest_flight or {}).get("buy_link")
+    shortest_link = (shortest_flight or {}).get("buy_link")
+    for flight in options:
+        f_link = flight.get("buy_link")
+        render_flight_card(
+            flight,
+            is_roundtrip=is_roundtrip,
+            is_cheapest=(flight is cheapest_flight or (bool(cheapest_link) and f_link == cheapest_link)),
+            is_shortest=(flight is shortest_flight or (bool(shortest_link) and f_link == shortest_link)),
+            default_currency=meta["currency"],
+        )
+
+    render_html("""
+    <div class="disclaimer-box">
+        Flight prices are live total quotes from Google Flights API; separate tax/fee breakdowns are not itemized by this endpoint. Confirm final fares and taxes on the booking link page.
+    </div>
+    """)
+
+
+def render_hotel_results(h_data: dict[str, Any], h_meta: dict[str, Any]) -> None:
+    """Render the live Nuitée / hotel search results section."""
+    st.markdown("---")
+    render_html("""
+    <div class="section-title">Hotel results (Nuitée)</div>
+    <div class="section-subtitle">Live hotel availability, room rates, meal plans, and cancellation policies.</div>
+    """)
+
+    if isinstance(h_data, dict) and h_data.get("error"):
+        st.error(str(h_data["error"]))
+        if h_data.get("fallback_note"):
+            st.caption(str(h_data["fallback_note"]))
+        return
+
+    hotels = h_data.get("hotels") or []
+    if not hotels:
+        st.info("No hotel rates matched your selected destination, dates, or budget.")
+        if h_data.get("fallback_note"):
+            st.caption(str(h_data["fallback_note"]))
+        return
+
+    cheapest_h = h_data.get("cheapest_hotel")
+    render_html(f"""
+    <div class="summary-bar">
+        <div>
+            <div class="summary-route">Hotels in {html.escape(str(h_meta.get("city_name", "")))}</div>
+            <div class="summary-sub">{html.escape(str(h_meta.get("checkin", "")))} → {html.escape(str(h_meta.get("checkout", "")))} · Currency: {html.escape(str(h_meta.get("currency", "USD")))}</div>
+        </div>
+        <div class="summary-stats">
+            <span class="stat-chip">{len(hotels)} properties available</span>
+        </div>
+    </div>
+    """)
+    for hotel in hotels:
+        render_hotel_card(hotel, is_cheapest=(hotel is cheapest_h))
+
+    scope_note = html.escape(
+        str(
+            h_data.get("price_comparison_scope")
+            or "Sorted lowest to highest total stay price among returned Nuitée offers; external OTAs were not queried."
+        )
+    )
+    render_html(f"""
+    <div class="disclaimer-box">
+        {scope_note} Nuitée LiteAPI does not return consumer booking URLs in search responses.
+    </div>
+    """)
+
+
+def render_activity_and_ecosystem(
+    activities: list[dict[str, Any]],
+    flight_ready: bool,
+    hotel_ready: bool,
+) -> None:
+    """Render the session activity log and Voyage AI ecosystem overview."""
+    st.markdown("---")
+    activity_count = len(activities)
+
+    with st.expander(f"⚡ Agent & API activity ({activity_count})", expanded=False):
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.caption(f"Flight API: `{'Configured' if flight_ready else 'Missing RAPIDAPI_KEY'}`")
+        with m2:
+            st.caption(f"Hotel API (Nuitée): `{'Configured' if hotel_ready else 'Missing NUITEE_API_KEY'}`")
+        with m3:
+            st.caption(f"Calls this session: `{activity_count}`")
+
+        if not activities:
+            st.caption("No agent or API calls executed yet.")
+        else:
+            for activity in reversed(activities):
+                tool_name = html.escape(str(activity.get("name", "Unknown")))
+                args_summary = html.escape(format_call_args(activity.get("args", {})))
+                status_text = html.escape(str(activity.get("status", "Executed")))
+                timestamp = html.escape(str(activity.get("timestamp", "")))
+                corr = activity.get("correlation_id")
+                corr_suffix = f" · id:{html.escape(str(corr))}" if corr else ""
+                meta_class = "activity-meta-err" if activity.get("status") in ("Error", "Rate limited") else "activity-meta"
+                render_html(f"""
+                <div class="activity-row">
+                    <div>
+                        <div class="activity-name">{tool_name}</div>
+                        <div class="activity-args">{args_summary}</div>
+                    </div>
+                    <div class="{meta_class}">{status_text} · {timestamp}{corr_suffix}</div>
+                </div>
+                """)
+
+    st.markdown("---")
+    render_html("""
+    <div class="section-title">Your travel ecosystem</div>
+    <div class="section-subtitle">Current active agents and planned modules in Voyage AI.</div>
+    """)
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        with st.container(border=True):
+            st.markdown("### ✈️ Flight Agent")
+            st.markdown("Google Flights API + fallback support.")
+            render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
+    with c2:
+        with st.container(border=True):
+            st.markdown("### 🏨 Hotel Agent")
+            st.markdown("Nuitée LiteAPI v3.0 + fallback support.")
+            render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
+    with c3:
+        with st.container(border=True):
+            st.markdown("### 🧭 Travel Supervisor")
+            st.markdown("Supervisor implemented and active.")
+            render_html('<span class="ecosystem-badge ecosystem-active">● Active</span>')
+
+    render_html("""
+    <div style="text-align:center;color:#7f91aa;font-size:11px;padding:24px 0 8px;letter-spacing:1px;">
+        VOYAGE AI &nbsp; · &nbsp; FLIGHT &amp; HOTEL TRAVEL PLATFORM
+    </div>
+    """)
+
+
+def render_agent_selector(use_flight: bool, use_hotel: bool, on_toggle) -> None:
+    """Render the Flight Agent and Hotel Agent selection cards and toggle buttons."""
+    sel_col1, sel_col2 = st.columns(2)
+    with sel_col1:
+        flight_card_cls = "agent-card agent-card-active" if use_flight else "agent-card agent-card-inactive"
+        flight_pill_cls = "agent-status-pill agent-status-on" if use_flight else "agent-status-pill agent-status-off"
+        flight_pill_txt = "● Selected" if use_flight else "○ Off"
+        render_html(f"""
+        <div class="{flight_card_cls}">
+            <div class="agent-card-top">
+                <div class="agent-card-title-row">
+                    <div class="agent-card-icon">✈️</div>
+                    <div class="agent-card-title">Flight Agent</div>
+                </div>
+                <span class="{flight_pill_cls}">{flight_pill_txt}</span>
+            </div>
+            <div class="agent-card-desc">
+                Live one-way, round-trip, and cheapest-date quotes via Google Flights API.
+            </div>
+        </div>
+        """)
+        st.button(
+            "✓ Flight Agent Selected" if use_flight else "+ Select Flight Agent",
+            key="toggle_flight_agent",
+            type="primary" if use_flight else "secondary",
+            on_click=on_toggle,
+            args=("select_flight_agent",),
+            width="stretch",
+        )
+
+    with sel_col2:
+        hotel_card_cls = "agent-card agent-card-active" if use_hotel else "agent-card agent-card-inactive"
+        hotel_pill_cls = "agent-status-pill agent-status-on" if use_hotel else "agent-status-pill agent-status-off"
+        hotel_pill_txt = "● Selected" if use_hotel else "○ Off"
+        render_html(f"""
+        <div class="{hotel_card_cls}">
+            <div class="agent-card-top">
+                <div class="agent-card-title-row">
+                    <div class="agent-card-icon">🏨</div>
+                    <div class="agent-card-title">Hotel Agent</div>
+                </div>
+                <span class="{hotel_pill_cls}">{hotel_pill_txt}</span>
+            </div>
+            <div class="agent-card-desc">
+                Real-time hotel availability, rooms, meal plans, and cancellation policies via Nuitée.
+            </div>
+        </div>
+        """)
+        st.button(
+            "✓ Hotel Agent Selected" if use_hotel else "+ Select Hotel Agent",
+            key="toggle_hotel_agent",
+            type="primary" if use_hotel else "secondary",
+            on_click=on_toggle,
+            args=("select_hotel_agent",),
+            width="stretch",
+        )
+
+
+def render_flight_inputs(today: date) -> dict[str, Any]:
+    """Render the Flight Agent input form and return normalized flight parameters."""
+    st.markdown("---")
+    render_html("""
+    <div class="card-heading">
+        <div class="card-icon">✈️</div>
+        <div class="card-heading-title">Flight Agent Inputs</div>
+    </div>
+    <div class="card-description">
+        Configure route, dates, passengers, travel class, and optional direct-flight preference.
+    </div>
+    """)
+
+    trip_type = st.radio(
+        "TRIP TYPE",
+        options=TRIP_TYPES,
+        horizontal=True,
+        key="flight_trip_type",
+    )
+
+    default_from_idx = AIRPORT_CODES.index("CAI") if "CAI" in AIRPORT_CODES else 0
+    default_to_idx = AIRPORT_CODES.index("LHR") if "LHR" in AIRPORT_CODES else 1
+
+    f_col1, f_col2 = st.columns(2)
+    with f_col1:
+        origin_code = st.selectbox(
+            "ORIGIN AIRPORT",
+            options=AIRPORT_CODES,
+            index=default_from_idx,
+            format_func=format_airport_option,
+            key="flight_origin",
+        )
+    with f_col2:
+        destination_code = st.selectbox(
+            "DESTINATION AIRPORT",
+            options=AIRPORT_CODES,
+            index=default_to_idx,
+            format_func=format_airport_option,
+            key="flight_destination",
+        )
+
+    departure_date_val: date | None = None
+    return_date_val: date | None = None
+    target_month_val: str | None = None
+
+    if trip_type == "One-way":
+        d_col1, d_col2, d_col3 = st.columns(3)
+        with d_col1:
+            departure_date_val = st.date_input(
+                "DEPARTURE DATE",
+                value=today + timedelta(days=30),
+                min_value=today,
+                key="flight_dep_oneway",
+            )
+        with d_col2:
+            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_oneway")
+        with d_col3:
+            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_oneway")
+    elif trip_type == "Round-trip":
+        d_col1, d_col2, d_col3, d_col4 = st.columns(4)
+        with d_col1:
+            departure_date_val = st.date_input(
+                "DEPARTURE DATE",
+                value=today + timedelta(days=30),
+                min_value=today,
+                key="flight_dep_rt",
+            )
+        with d_col2:
+            return_date_val = st.date_input(
+                "RETURN DATE (OPTIONAL FOR ONE-WAY)",
+                value=today + timedelta(days=37),
+                min_value=today + timedelta(days=1),
+                key="flight_ret_rt",
+            )
+        with d_col3:
+            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_rt")
+        with d_col4:
+            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_rt")
+    else:
+        month_options = get_upcoming_months(count=12)
+        month_values = [item[0] for item in month_options]
+        month_labels = dict(month_options)
+        d_col1, d_col2, d_col3 = st.columns(3)
+        with d_col1:
+            target_month_val = st.selectbox(
+                "TRAVEL MONTH",
+                options=month_values,
+                index=min(1, len(month_values) - 1),
+                format_func=lambda ym: month_labels[ym],
+                key="flight_month",
+            )
+        with d_col2:
+            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_cd")
+        with d_col3:
+            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_cd")
+
+    p_col1, p_col2 = st.columns(2)
+    with p_col1:
+        travel_class = st.selectbox("TRAVEL CLASS", options=TRAVEL_CLASSES, key="flight_class")
+    with p_col2:
+        st.markdown("<div style='height: 24px'></div>", unsafe_allow_html=True)
+        direct_only = st.checkbox("Direct flights only (optional)", value=False, key="flight_direct_only")
+
+    return {
+        "trip_type": trip_type,
+        "from_airport": origin_code,
+        "to_airport": destination_code,
+        "departure_date": departure_date_val.isoformat() if departure_date_val else None,
+        "return_date": return_date_val.isoformat() if return_date_val else None,
+        "month": target_month_val,
+        "adults": int(flight_adults),
+        "travel_class": travel_class,
+        "direct_only": bool(direct_only),
+        "currency": flight_currency,
+    }
+
+
+def render_hotel_inputs(
+    today: date,
+    use_flight: bool,
+    flight_inputs: dict[str, Any],
+) -> dict[str, Any]:
+    """Render the Hotel Agent input form and return normalized hotel parameters."""
+    st.markdown("---")
+    render_html("""
+    <div class="card-heading">
+        <div class="card-icon">🏨</div>
+        <div class="card-heading-title">Hotel Agent Inputs (Nuitée)</div>
+    </div>
+    <div class="card-description">
+        Configure hotel destination, stay dates, room occupancy, nationality, and optional budget.
+    </div>
+    """)
+
+    destinations = get_hotel_destinations()
+    dest_labels = [d["label"] for d in destinations]
+    default_city = "London"
+    if use_flight and flight_inputs.get("to_airport") in AIRPORTS_BY_CODE:
+        default_city = AIRPORTS_BY_CODE[flight_inputs["to_airport"]].city
+    default_dest_idx = next((i for i, d in enumerate(destinations) if d["city"] == default_city), 0)
+
+    h_col1, h_col2, h_col3 = st.columns([2, 1, 1])
+    with h_col1:
+        selected_dest_label = st.selectbox(
+            "DESTINATION",
+            options=dest_labels,
+            index=default_dest_idx,
+            key="hotel_destination",
+        )
+        selected_dest = destinations[dest_labels.index(selected_dest_label)]
+    with h_col2:
+        default_checkin = (
+            date.fromisoformat(flight_inputs["departure_date"])
+            if use_flight and flight_inputs.get("departure_date")
+            else today + timedelta(days=30)
+        )
+        checkin_val = st.date_input("CHECK-IN DATE", value=default_checkin, min_value=today, key="hotel_checkin")
+    with h_col3:
+        default_checkout = (
+            date.fromisoformat(flight_inputs["return_date"])
+            if use_flight
+            and flight_inputs.get("return_date")
+            and flight_inputs["return_date"] > default_checkin.isoformat()
+            else default_checkin + timedelta(days=3)
+        )
+        checkout_val = st.date_input(
+            "CHECK-OUT DATE",
+            value=default_checkout,
+            min_value=today + timedelta(days=1),
+            key="hotel_checkout",
+        )
+
+    g_col1, g_col2, g_col3, g_col4 = st.columns(4)
+    with g_col1:
+        hotel_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=2, key="hotel_adults")
+    with g_col2:
+        hotel_children = st.number_input("CHILDREN", min_value=0, max_value=6, value=0, key="hotel_children")
+    with g_col3:
+        hotel_rooms = st.number_input("ROOMS", min_value=1, max_value=5, value=1, key="hotel_rooms")
+    with g_col4:
+        hotel_nationality = st.selectbox("GUEST NATIONALITY", options=GUEST_NATIONALITIES, index=0, key="hotel_nationality")
+
+    children_ages: list[int] = []
+    if int(hotel_children) > 0:
+        age_cols = st.columns(int(hotel_children))
+        for idx, age_col in enumerate(age_cols):
+            with age_col:
+                age = st.number_input(
+                    f"CHILD {idx + 1} AGE",
+                    min_value=0,
+                    max_value=17,
+                    value=8,
+                    key=f"hotel_child_age_{idx}",
+                )
+                children_ages.append(int(age))
+
+    b_col1, b_col2, b_col3 = st.columns(3)
+    with b_col1:
+        hotel_budget = st.number_input(
+            "MAX BUDGET (OPTIONAL, 0 = NO LIMIT)",
+            min_value=0.0,
+            value=0.0,
+            step=50.0,
+            key="hotel_budget",
+        )
+    with b_col2:
+        hotel_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="hotel_currency")
+    with b_col3:
+        st.markdown("<div style='height: 24px'></div>", unsafe_allow_html=True)
+        hotel_refundable_only = st.checkbox(
+            "Refundable rates only (optional)",
+            value=False,
+            key="hotel_refundable_only",
+        )
+
+    return {
+        "city_name": selected_dest["city"],
+        "country_code": selected_dest["country_code"],
+        "checkin": checkin_val.isoformat(),
+        "checkout": checkout_val.isoformat(),
+        "adults": int(hotel_adults),
+        "children_ages": children_ages,
+        "rooms": int(hotel_rooms),
+        "max_budget": float(hotel_budget) if hotel_budget > 0 else None,
+        "currency": hotel_currency,
+        "guest_nationality": hotel_nationality,
+        "refundable_only": bool(hotel_refundable_only),
+    }
