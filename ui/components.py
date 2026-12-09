@@ -158,6 +158,21 @@ def extract_flight_summary(
     }
 
 
+def _flight_link_html(
+    url: Any,
+    *,
+    css_class: str = "book-link-inline",
+    empty_note: str = "Booking link unavailable",
+) -> str:
+    """Return a clickable flight booking link or an honest muted note."""
+    if is_valid_http_url(url):
+        return (
+            f'<a class="{css_class}" href="{html.escape(str(url), quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
+        )
+    return f'<span class="muted-note">{html.escape(empty_note)}</span>'
+
+
 def render_highlight_card(
     title: str,
     badge_class: str,
@@ -167,12 +182,7 @@ def render_highlight_card(
 ) -> None:
     """Render a Cheapest or Shortest flight highlight card."""
     info = extract_flight_summary(flight, is_roundtrip, default_currency=default_currency)
-    link_html = (
-        f'<a class="book-link-inline" href="{html.escape(info["buy_link"], quote=True)}" '
-        f'target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
-        if is_valid_http_url(info["buy_link"])
-        else '<span class="muted-note">Booking link unavailable</span>'
-    )
+    link_html = _flight_link_html(info["buy_link"])
 
     render_html(f"""
     <div class="highlight-card">
@@ -227,12 +237,7 @@ def render_flight_card(
         """
 
     out_meta = " · ".join(p for p in (info["outbound_duration"], info["outbound_stops"]) if p)
-    action_html = (
-        f'<a class="book-btn" href="{html.escape(info["buy_link"], quote=True)}" '
-        f'target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
-        if is_valid_http_url(info["buy_link"])
-        else '<span class="muted-note">Booking link unavailable</span>'
-    )
+    action_html = _flight_link_html(info["buy_link"], css_class="book-btn")
 
     render_html(f"""
     <div class="flight-card">
@@ -465,11 +470,9 @@ def render_flight_results(raw_result: Any, meta: dict[str, Any]) -> None:
             dep_d = cheapest_entry.get("departure_date") or "N/A"
             ret_d = cheapest_entry.get("return_date")
             date_line = f"{dep_d} → {ret_d}" if ret_d else str(dep_d)
-            cheapest_url = cheapest_entry.get("buy_link")
-            cheapest_link_html = (
-                f'<a class="book-link-inline" href="{html.escape(cheapest_url, quote=True)}" target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
-                if is_valid_http_url(cheapest_url)
-                else '<span class="muted-note">Booking link unavailable (calendar fares are estimates — run One-way or Round-trip for live booking links)</span>'
+            cheapest_link_html = _flight_link_html(
+                cheapest_entry.get("buy_link"),
+                empty_note="Booking link unavailable (calendar fares are estimates — run One-way or Round-trip for live booking links)",
             )
             render_html(f"""
             <div class="highlight-card">
@@ -488,12 +491,7 @@ def render_flight_results(raw_result: Any, meta: dict[str, Any]) -> None:
             dep_val = html.escape(str(entry.get("departure_date") or "N/A"))
             ret_cell = f"<td>{html.escape(str(entry.get('return_date') or '—'))}</td>" if has_return_dates else ""
             price_val = html.escape(f"{res_currency} {entry.get('price')}")
-            entry_url = entry.get("buy_link")
-            booking_cell = (
-                f'<a class="book-link-inline" href="{html.escape(entry_url, quote=True)}" target="_blank" rel="noopener noreferrer">View / Book Flight ↗</a>'
-                if is_valid_http_url(entry_url)
-                else '<span class="muted-note">Booking link unavailable</span>'
-            )
+            booking_cell = _flight_link_html(entry.get("buy_link"))
             rows_html.append(f"<tr><td>{dep_val}</td>{ret_cell}<td><strong>{price_val}</strong></td><td>{booking_cell}</td></tr>")
 
         render_html(
@@ -689,61 +687,65 @@ def render_activity_and_ecosystem(
     """)
 
 
+def _render_agent_card(
+    *,
+    selected: bool,
+    icon: str,
+    title: str,
+    description: str,
+    button_key: str,
+    state_key: str,
+    on_toggle,
+) -> None:
+    card_cls = "agent-card agent-card-active" if selected else "agent-card agent-card-inactive"
+    pill_cls = "agent-status-pill agent-status-on" if selected else "agent-status-pill agent-status-off"
+    pill_txt = "● Selected" if selected else "○ Off"
+    render_html(f"""
+    <div class="{card_cls}">
+        <div class="agent-card-top">
+            <div class="agent-card-title-row">
+                <div class="agent-card-icon">{icon}</div>
+                <div class="agent-card-title">{html.escape(title)}</div>
+            </div>
+            <span class="{pill_cls}">{pill_txt}</span>
+        </div>
+        <div class="agent-card-desc">
+            {html.escape(description)}
+        </div>
+    </div>
+    """)
+    st.button(
+        f"✓ {title} Selected" if selected else f"+ Select {title}",
+        key=button_key,
+        type="primary" if selected else "secondary",
+        on_click=on_toggle,
+        args=(state_key,),
+        width="stretch",
+    )
+
+
 def render_agent_selector(use_flight: bool, use_hotel: bool, on_toggle) -> None:
     """Render the Flight Agent and Hotel Agent selection cards and toggle buttons."""
     sel_col1, sel_col2 = st.columns(2)
     with sel_col1:
-        flight_card_cls = "agent-card agent-card-active" if use_flight else "agent-card agent-card-inactive"
-        flight_pill_cls = "agent-status-pill agent-status-on" if use_flight else "agent-status-pill agent-status-off"
-        flight_pill_txt = "● Selected" if use_flight else "○ Off"
-        render_html(f"""
-        <div class="{flight_card_cls}">
-            <div class="agent-card-top">
-                <div class="agent-card-title-row">
-                    <div class="agent-card-icon">✈️</div>
-                    <div class="agent-card-title">Flight Agent</div>
-                </div>
-                <span class="{flight_pill_cls}">{flight_pill_txt}</span>
-            </div>
-            <div class="agent-card-desc">
-                Live one-way, round-trip, and cheapest-date quotes via Google Flights API.
-            </div>
-        </div>
-        """)
-        st.button(
-            "✓ Flight Agent Selected" if use_flight else "+ Select Flight Agent",
-            key="toggle_flight_agent",
-            type="primary" if use_flight else "secondary",
-            on_click=on_toggle,
-            args=("select_flight_agent",),
-            width="stretch",
+        _render_agent_card(
+            selected=use_flight,
+            icon="✈️",
+            title="Flight Agent",
+            description="Live one-way, round-trip, and cheapest-date quotes via Google Flights API.",
+            button_key="toggle_flight_agent",
+            state_key="select_flight_agent",
+            on_toggle=on_toggle,
         )
-
     with sel_col2:
-        hotel_card_cls = "agent-card agent-card-active" if use_hotel else "agent-card agent-card-inactive"
-        hotel_pill_cls = "agent-status-pill agent-status-on" if use_hotel else "agent-status-pill agent-status-off"
-        hotel_pill_txt = "● Selected" if use_hotel else "○ Off"
-        render_html(f"""
-        <div class="{hotel_card_cls}">
-            <div class="agent-card-top">
-                <div class="agent-card-title-row">
-                    <div class="agent-card-icon">🏨</div>
-                    <div class="agent-card-title">Hotel Agent</div>
-                </div>
-                <span class="{hotel_pill_cls}">{hotel_pill_txt}</span>
-            </div>
-            <div class="agent-card-desc">
-                Real-time hotel availability, rooms, meal plans, and cancellation policies via Nuitée.
-            </div>
-        </div>
-        """)
-        st.button(
-            "✓ Hotel Agent Selected" if use_hotel else "+ Select Hotel Agent",
-            key="toggle_hotel_agent",
-            type="primary" if use_hotel else "secondary",
-            on_click=on_toggle,
-            args=("select_hotel_agent",),
-            width="stretch",
+        _render_agent_card(
+            selected=use_hotel,
+            icon="🏨",
+            title="Hotel Agent",
+            description="Real-time hotel availability, rooms, meal plans, and cancellation policies via Nuitée.",
+            button_key="toggle_hotel_agent",
+            state_key="select_hotel_agent",
+            on_toggle=on_toggle,
         )
 
 
@@ -792,6 +794,13 @@ def render_flight_inputs(today: date) -> dict[str, Any]:
     return_date_val: date | None = None
     target_month_val: str | None = None
 
+    def _adults_and_currency(col_adults, col_currency, suffix: str) -> tuple[int, str]:
+        with col_adults:
+            adults_val = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key=f"flight_adults_{suffix}")
+        with col_currency:
+            curr_val = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key=f"flight_curr_{suffix}")
+        return int(adults_val), curr_val
+
     if trip_type == "One-way":
         d_col1, d_col2, d_col3 = st.columns(3)
         with d_col1:
@@ -801,10 +810,7 @@ def render_flight_inputs(today: date) -> dict[str, Any]:
                 min_value=today,
                 key="flight_dep_oneway",
             )
-        with d_col2:
-            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_oneway")
-        with d_col3:
-            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_oneway")
+        flight_adults, flight_currency = _adults_and_currency(d_col2, d_col3, "oneway")
     elif trip_type == "Round-trip":
         d_col1, d_col2, d_col3, d_col4 = st.columns(4)
         with d_col1:
@@ -821,10 +827,7 @@ def render_flight_inputs(today: date) -> dict[str, Any]:
                 min_value=today + timedelta(days=1),
                 key="flight_ret_rt",
             )
-        with d_col3:
-            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_rt")
-        with d_col4:
-            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_rt")
+        flight_adults, flight_currency = _adults_and_currency(d_col3, d_col4, "rt")
     else:
         month_options = get_upcoming_months(count=12)
         month_values = [item[0] for item in month_options]
@@ -838,10 +841,7 @@ def render_flight_inputs(today: date) -> dict[str, Any]:
                 format_func=lambda ym: month_labels[ym],
                 key="flight_month",
             )
-        with d_col2:
-            flight_adults = st.number_input("ADULTS", min_value=1, max_value=9, value=1, key="flight_adults_cd")
-        with d_col3:
-            flight_currency = st.selectbox("CURRENCY", options=SUPPORTED_CURRENCIES, key="flight_curr_cd")
+        flight_adults, flight_currency = _adults_and_currency(d_col2, d_col3, "cd")
 
     p_col1, p_col2 = st.columns(2)
     with p_col1:

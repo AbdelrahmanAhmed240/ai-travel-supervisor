@@ -46,39 +46,23 @@ def _cached_flight_search(
     if _miss_marker is not None:
         _miss_marker.append(True)
 
-    extra: dict[str, Any] = {}
-    if _correlation_id:
-        extra["correlation_id"] = _correlation_id
-    if adults is not None:
-        extra["adults"] = adults
-    if travel_class is not None:
-        extra["travel_class"] = travel_class
+    extra = {
+        k: v
+        for k, v in (
+            ("correlation_id", _correlation_id),
+            ("adults", adults),
+            ("travel_class", travel_class),
+        )
+        if v is not None
+    }
+    common = {"from_airport": from_airport, "to_airport": to_airport, "currency": currency, **extra}
 
     if trip_type == "One-way" and departure_date is not None:
-        result = search_oneway_flights(
-            departure_date=departure_date,
-            from_airport=from_airport,
-            to_airport=to_airport,
-            currency=currency,
-            **extra,
-        )
+        result = search_oneway_flights(departure_date=departure_date, **common)
     elif trip_type == "Round-trip" and departure_date is not None and return_date is not None:
-        result = search_roundtrip_flights(
-            departure_date=departure_date,
-            return_date=return_date,
-            from_airport=from_airport,
-            to_airport=to_airport,
-            currency=currency,
-            **extra,
-        )
+        result = search_roundtrip_flights(departure_date=departure_date, return_date=return_date, **common)
     else:
-        result = search_cheapest_dates(
-            from_airport=from_airport,
-            to_airport=to_airport,
-            month=month or date.today().strftime("%Y-%m"),
-            currency=currency,
-            **extra,
-        )
+        result = search_cheapest_dates(month=month or date.today().strftime("%Y-%m"), **common)
 
     if isinstance(result, dict) and result.get("error"):
         raise _UncacheableAPIError(result)

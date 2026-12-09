@@ -311,18 +311,11 @@ def _send_flight_request(endpoint, payload):
     return fallback
 
 
-def search_oneway_flights(departure_date, from_airport, to_airport, **filters):
-    payload = _payload(
-        departure_date=_validate_date(departure_date, "departure_date"),
-        from_airport=_validate_airports(from_airport, "from_airport"),
-        to_airport=_validate_airports(to_airport, "to_airport"),
-        **filters,
-    )
-    return _send_flight_request(ONEWAY, payload)
-
-
-def search_roundtrip_flights(departure_date, return_date, from_airport, to_airport, **filters):
-    dep, ret = validate_date_range(departure_date, return_date)
+def _search_route(endpoint, departure_date, from_airport, to_airport, return_date=None, **filters):
+    if return_date is not None:
+        dep, ret = validate_date_range(departure_date, return_date)
+    else:
+        dep, ret = _validate_date(departure_date, "departure_date"), None
     payload = _payload(
         departure_date=dep,
         return_date=ret,
@@ -330,7 +323,15 @@ def search_roundtrip_flights(departure_date, return_date, from_airport, to_airpo
         to_airport=_validate_airports(to_airport, "to_airport"),
         **filters,
     )
-    return _send_flight_request(ROUNDTRIP, payload)
+    return _send_flight_request(endpoint, payload)
+
+
+def search_oneway_flights(departure_date, from_airport, to_airport, **filters):
+    return _search_route(ONEWAY, departure_date, from_airport, to_airport, **filters)
+
+
+def search_roundtrip_flights(departure_date, return_date, from_airport, to_airport, **filters):
+    return _search_route(ROUNDTRIP, departure_date, from_airport, to_airport, return_date=return_date, **filters)
 
 
 def search_cheapest_dates(from_airport, to_airport, **filters):
@@ -350,25 +351,11 @@ def search_cheapest_dates(from_airport, to_airport, **filters):
 
 
 def search_oneway_multi_airport(departure_date, from_airport, to_airport, **filters):
-    payload = _payload(
-        departure_date=_validate_date(departure_date, "departure_date"),
-        from_airport=_validate_airports(from_airport, "from_airport"),
-        to_airport=_validate_airports(to_airport, "to_airport"),
-        **filters,
-    )
-    return _send_flight_request(ONEWAY_MULTI, payload)
+    return _search_route(ONEWAY_MULTI, departure_date, from_airport, to_airport, **filters)
 
 
 def search_roundtrip_multi_airport(departure_date, return_date, from_airport, to_airport, **filters):
-    dep, ret = validate_date_range(departure_date, return_date)
-    payload = _payload(
-        departure_date=dep,
-        return_date=ret,
-        from_airport=_validate_airports(from_airport, "from_airport"),
-        to_airport=_validate_airports(to_airport, "to_airport"),
-        **filters,
-    )
-    return _send_flight_request(ROUNDTRIP_MULTI, payload)
+    return _search_route(ROUNDTRIP_MULTI, departure_date, from_airport, to_airport, return_date=return_date, **filters)
 
 
 # ---------------------------------------------------------------------------

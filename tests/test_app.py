@@ -154,10 +154,10 @@ def test_build_hotel_booking_html_handles_direct_search_and_missing_urls():
     assert "href=" not in unsafe_html
 
 
-def test_app_process_supervisor_message_and_no_bottom_chatbox():
-    with patch.object(app, "ask_supervisor", return_value="Flight reply") as mock_ask:
-        reply = app.process_supervisor_message("  Find flights to London  ", thread_id="t1")
-        empty_reply = app.process_supervisor_message("   ", thread_id="t1")
+def test_app_process_swarm_message_and_no_bottom_chatbox():
+    with patch.object(app, "ask_swarm", return_value="Flight reply") as mock_ask:
+        reply = app.process_swarm_message("  Find flights to London  ", thread_id="t1")
+        empty_reply = app.process_swarm_message("   ", thread_id="t1")
 
     assert reply == "Flight reply"
     assert empty_reply == ""

@@ -22,11 +22,6 @@ def get_rapidapi_key() -> str | None:
 def get_nuitee_api_key() -> str | None:
     return _env("NUITEE_API_KEY")
 
-def get_flight_fallback_url() -> str | None:
-    return _env("FLIGHT_FALLBACK_URL")
-
-def get_hotel_fallback_url() -> str | None:
-    return _env("HOTEL_FALLBACK_URL")
 
 def get_serpapi_key(fallback_env: str | None = None) -> str | None:
     """Return a SerpApi API key from `fallback_env` or configured fallback URL variables."""
@@ -64,7 +59,7 @@ def get_llm(
 
 
 def get_model(**kwargs: Any) -> Any:
-    """Alias for `get_llm()` used by the Travel Supervisor."""
+    """Alias for `get_llm()` used by the Travel Swarm."""
     return get_llm(**kwargs)
 
 

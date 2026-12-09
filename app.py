@@ -35,7 +35,7 @@ if not logging.getLogger().handlers:
     )
 logger = logging.getLogger(__name__)
 
-ask_supervisor = None
+ask_swarm = None
 
 
 @st.cache_resource
@@ -114,16 +114,16 @@ def record_activity(
     )
 
 
-def process_supervisor_message(message: str, thread_id: str = "default") -> str:
-    """Process a user message lazily through the Travel Supervisor."""
+def process_swarm_message(message: str, thread_id: str = "default") -> str:
+    """Process a user message lazily through the Travel Swarm."""
     cleaned = message.strip()
     if not cleaned:
         return ""
-    runner = ask_supervisor
+    runner = ask_swarm
     if runner is None:
-        from supervisor.travel_supervisor import ask_supervisor as _ask_supervisor
+        from swarm.travel_swarm import ask_swarm as _ask_swarm
 
-        runner = _ask_supervisor
+        runner = _ask_swarm
     return runner(cleaned, thread_id=thread_id)
 
 
@@ -149,6 +149,20 @@ def _validate_inputs(
     return errors
 
 
+def _store_flight_result(f_res: dict[str, Any], flight_inputs: dict[str, Any]) -> None:
+    st.session_state.flight_search_result = f_res.get("raw") or (
+        {"error": f_res.get("error")} if f_res.get("error") else None
+    )
+    st.session_state.flight_search_meta = _build_flight_meta(flight_inputs)
+
+
+def _store_hotel_result(h_res: dict[str, Any], hotel_inputs: dict[str, Any]) -> None:
+    st.session_state.hotel_search_result = (
+        h_res.get("data") if h_res.get("success") else (h_res.get("data") or {"error": h_res.get("error")})
+    )
+    st.session_state.hotel_search_meta = hotel_inputs
+
+
 def _run_search_now(
     use_flight: bool,
     use_hotel: bool,
@@ -162,8 +176,7 @@ def _run_search_now(
         if use_flight and not use_hotel:
             with st.spinner("Flight Agent is searching live flights..."):
                 f_res = _get_flight_agent().search(**flight_inputs, correlation_id=corr_id)
-            st.session_state.flight_search_result = f_res.get("raw") or {"error": f_res.get("error")}
-            st.session_state.flight_search_meta = _build_flight_meta(flight_inputs)
+            _store_flight_result(f_res, flight_inputs)
             st.session_state.hotel_search_result = None
             record_activity(
                 f"FlightAgent.{f_res['tool_called']}",
@@ -174,10 +187,7 @@ def _run_search_now(
         elif use_hotel and not use_flight:
             with st.spinner("Hotel Agent is searching Nuitée rates..."):
                 h_res = _get_hotel_agent().search(**hotel_inputs, session_id=session_id, correlation_id=corr_id)
-            st.session_state.hotel_search_result = (
-                h_res["data"] if h_res["success"] else (h_res.get("data") or {"error": h_res.get("error")})
-            )
-            st.session_state.hotel_search_meta = hotel_inputs
+            _store_hotel_result(h_res, hotel_inputs)
             st.session_state.flight_search_result = None
             record_activity(
                 f"HotelAgent.{h_res['tool_called']}",
@@ -196,14 +206,8 @@ def _run_search_now(
                     )
                     f_res = f_future.result()
                     h_res = h_future.result()
-            st.session_state.flight_search_result = f_res.get("raw") or (
-                {"error": f_res.get("error")} if f_res.get("error") else None
-            )
-            st.session_state.flight_search_meta = _build_flight_meta(flight_inputs)
-            st.session_state.hotel_search_result = (
-                h_res.get("data") if h_res.get("success") else (h_res.get("data") or {"error": h_res.get("error")})
-            )
-            st.session_state.hotel_search_meta = hotel_inputs
+            _store_flight_result(f_res, flight_inputs)
+            _store_hotel_result(h_res, hotel_inputs)
             record_activity("SearchNow.FlightAndHotel", {"agents": "flight, hotel"}, "Executed", correlation_id=corr_id)
     except Exception as error:
         logger.exception("Search Now failed correlation_id=%s", corr_id)
