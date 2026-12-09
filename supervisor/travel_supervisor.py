@@ -3,10 +3,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from langchain_core.tools import tool
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph_supervisor import create_supervisor
-from agents.flight_agent import flight_agent
-from agents.hotel_agent import hotel_agent
+from agents.flight_agent import get_flight_agent
+from agents.hotel_agent import get_hotel_agent
 from config import get_model
 
 SUPERVISOR_PROMPT = """
@@ -39,6 +37,16 @@ def _invoke_specialist(agent: Any, task: str, label: str) -> str:
     except Exception as error:
         return f"{label} search failed ({type(error).__name__}: {error})"
 
+flight_agent = None
+hotel_agent = None
+_supervisor_app = None
+
+def _resolve_flight_agent():
+    return flight_agent if flight_agent is not None else get_flight_agent()
+
+def _resolve_hotel_agent():
+    return hotel_agent if hotel_agent is not None else get_hotel_agent()
+
 @tool(return_direct=True)
 def transfer_to_flight_and_hotel_agents(
     flight_task: str | dict[str, Any],
@@ -48,20 +56,21 @@ def transfer_to_flight_and_hotel_agents(
     clean_flight_task = _normalize_task(flight_task)
     clean_hotel_task = _normalize_task(hotel_task)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        flight_future = executor.submit(_invoke_specialist, flight_agent, clean_flight_task, "Flight")
-        hotel_future = executor.submit(_invoke_specialist, hotel_agent, clean_hotel_task, "Hotel")
+        flight_future = executor.submit(_invoke_specialist, _resolve_flight_agent(), clean_flight_task, "Flight")
+        hotel_future = executor.submit(_invoke_specialist, _resolve_hotel_agent(), clean_hotel_task, "Hotel")
         flight_text = flight_future.result()
         hotel_text = hotel_future.result()
     return f"FLIGHT RESULTS:\n{flight_text}\n\nHOTEL RESULTS:\n{hotel_text}"
-
-_supervisor_app = None
 
 def get_travel_supervisor():
     global _supervisor_app
 
     if _supervisor_app is None:
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph_supervisor import create_supervisor
+
         workflow = create_supervisor(
-            [flight_agent, hotel_agent],
+            [_resolve_flight_agent(), _resolve_hotel_agent()],
             model=get_model(),
             tools=[transfer_to_flight_and_hotel_agents],
             prompt=SUPERVISOR_PROMPT,

@@ -275,3 +275,11 @@ def test_supervisor_followup_memory_and_thread_isolation(monkeypatch):
 
     assert "Nadia" in remembered
     assert "Nadia" not in isolated
+
+
+def test_importing_supervisor_does_not_initialize_llm():
+    import importlib
+    import config
+
+    with patch.object(config, "get_llm", side_effect=AssertionError("LLM initialized at import time")):
+        importlib.reload(ts)

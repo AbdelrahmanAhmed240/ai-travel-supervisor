@@ -10,7 +10,6 @@ import streamlit as st
 from agents.flight_agent import FlightAgent
 from agents.hotel_agent import HotelAgent
 from config import get_nuitee_api_key, get_rapidapi_key
-from supervisor.travel_supervisor import ask_supervisor
 from tools.flight_tools import (
     extract_booking_url,
     extract_currency_from_flight,
@@ -149,12 +148,19 @@ def record_activity(
         }
     )
 
+ask_supervisor = None
+
 def process_supervisor_message(message: str, thread_id: str = "default") -> str:
     """Process a user message through the Travel Supervisor."""
     cleaned = message.strip()
     if not cleaned:
         return ""
-    return ask_supervisor(cleaned, thread_id=thread_id)
+    runner = ask_supervisor
+    if runner is None:
+        from supervisor.travel_supervisor import ask_supervisor as _ask_supervisor
+
+        runner = _ask_supervisor
+    return runner(cleaned, thread_id=thread_id)
 
 # =====================================================
 # FLIGHT & HOTEL RESULT RENDERERS
